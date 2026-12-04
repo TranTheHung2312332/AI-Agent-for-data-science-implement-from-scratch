@@ -6,13 +6,35 @@ from websockets.exceptions import WebSocketException
 from src.execution.jupyter import execute_code
 
 
+DEFAULT_JUPYTER_URL = "http://127.0.0.1:8888"
+
+
+def _local_token(server_url: str) -> str | None:
+    local_urls = {DEFAULT_JUPYTER_URL, "http://localhost:8888"}
+    if server_url.rstrip("/") not in local_urls:
+        return None
+
+    from jupyter_server.serverapp import list_running_servers
+
+    for server in list_running_servers():
+        if server.get("url", "").rstrip("/") in local_urls and server.get("token"):
+            return server["token"]
+    return None
+
+
 def main() -> None:
-    server_url = os.getenv("JUPYTER_URL", "http://127.0.0.1:8888")
+    server_url = os.getenv("JUPYTER_URL", DEFAULT_JUPYTER_URL)
     token = os.getenv("JUPYTER_TOKEN")
     headers = {"Authorization": f"token {token}"} if token else {}
 
     with httpx.Client(base_url=server_url, headers=headers, timeout=15) as client:
-        client.get("api/status").raise_for_status()
+        status = client.get("api/status")
+        if status.status_code in (401, 403) and not token:
+            token = _local_token(server_url)
+            if token:
+                client.headers["Authorization"] = f"token {token}"
+                status = client.get("api/status")
+        status.raise_for_status()
         print("[INFO] Jupyter Server connected")
 
         response = client.post("api/kernels", json={"name": "python3"})
