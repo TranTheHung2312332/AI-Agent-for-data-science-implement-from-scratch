@@ -1,71 +1,297 @@
+from __future__ import annotations
+
+import asyncio
 import json
-from datetime import datetime, timezone
-from time import monotonic
-from uuid import uuid4
+import logging
+import math
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from inspect import signature
+from typing import Any
+from urllib.parse import quote, urlsplit
 
 import httpx
-from websockets.sync.client import connect
+from pydantic import SecretStr
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
 
-def execute_code(client: httpx.Client, kernel_path: str, code: str) -> str:
-    session_id = uuid4().hex
-    message_id = uuid4().hex
-    channels = client.build_request(
-        "GET", f"{kernel_path}/channels", params={"session_id": session_id}
-    )
-    scheme = "wss" if channels.url.scheme == "https" else "ws"
-    websocket_url = str(channels.url.copy_with(scheme=scheme))
-    token_header = channels.headers.get("Authorization")
-    headers = {"Authorization": token_header} if token_header else {}
+class JupyterError(Exception):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        self.retryable = retryable
 
-    request = {
-        "header": {
-            "msg_id": message_id,
-            "session": session_id,
-            "username": "cli",
-            "date": datetime.now(timezone.utc).isoformat(),
-            "msg_type": "execute_request",
-            "version": "5.3",
-        },
-        "parent_header": {},
-        "metadata": {},
-        "content": {
-            "code": code,
-            "silent": False,
-            "store_history": False,
-            "user_expressions": {},
-            "allow_stdin": False,
-            "stop_on_error": True,
-        },
-        "channel": "shell",
-    }
 
-    stdout: list[str] = []
-    replied = False
-    idle = False
-    with connect(websocket_url, additional_headers=headers) as socket:
-        socket.send(json.dumps(request))
-        deadline = monotonic() + 30
-        while not (replied and idle):
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Timed out waiting for the Python kernel")
-            message = json.loads(socket.recv(timeout=remaining))
-            if message["parent_header"].get("msg_id") != message_id:
-                continue
+def _status_error(status: int) -> JupyterError:
+    if status in {401, 403}:
+        return JupyterError("AUTH_FAILED", "Jupyter authentication failed", status_code=status)
+    if status == 404:
+        return JupyterError("NOT_FOUND", "Jupyter resource was not found", status_code=status)
+    if status == 409:
+        return JupyterError("SESSION_CONFLICT", "Jupyter reported a conflict", status_code=status)
+    return JupyterError("HTTP_ERROR", f"Jupyter returned HTTP {status}", status_code=status)
 
-            message_type = message["header"]["msg_type"]
-            content = message["content"]
-            if message_type == "stream" and content["name"] == "stdout":
-                stdout.append(content["text"])
-            elif message_type == "execute_reply":
-                status = content["status"]
-                if status == "error":
-                    raise RuntimeError(f"{content['ename']}: {content['evalue']}")
-                if status != "ok":
-                    raise RuntimeError(f"Kernel execution ended with status {status}")
-                replied = True
-            elif message_type == "status" and content["execution_state"] == "idle":
-                idle = True
 
-    return "".join(stdout)
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant: {value}")
+
+
+def _segment(value: str) -> str:
+    if not value or value in {".", ".."} or any(char in value for char in "/\\\x00"):
+        raise JupyterError("INVALID_PATH", "Invalid Jupyter path segment")
+    return quote(value, safe="")
+
+
+def _contents_endpoint(path: str, *, allow_root: bool = False) -> str:
+    if not path and allow_root:
+        return "api/contents"
+    if len(path) >= 2 and path[0].isascii() and path[0].isalpha() and path[1] == ":":
+        raise JupyterError("INVALID_PATH", "Jupyter content paths must be relative POSIX paths")
+    return "api/contents/" + "/".join(_segment(segment) for segment in path.split("/"))
+
+
+class _ConnectWithoutRedirects(connect):
+    def process_redirect(self, exc: Exception) -> Exception:
+        # The Authorization header is scoped to the configured server.
+        return exc
+
+
+# The WebSocket library's debug logs include request headers and raw frames.
+_WIRE_LOGGER = logging.Logger(__name__ + ".wire", level=logging.CRITICAL + 1)
+# websockets 15 adds ambient proxy discovery. Version 14 opens a direct socket.
+_WS_CONNECTION_OPTIONS = {"proxy": None} if "proxy" in signature(connect).parameters else {}
+
+
+class KernelChannels:
+    def __init__(self, socket: ClientConnection, *, max_message_bytes: int) -> None:
+        self._socket = socket
+        self._max_message_bytes = max_message_bytes
+
+    @staticmethod
+    def _closed_error(error: ConnectionClosed) -> JupyterError:
+        codes = {frame.code for frame in (error.sent, error.rcvd) if frame is not None}
+        if 1009 in codes:
+            return JupyterError("FRAME_TOO_LARGE", "Jupyter WebSocket message exceeded the limit")
+        if codes & {1002, 1007}:
+            return JupyterError("INVALID_MESSAGE", "Jupyter sent an invalid WebSocket message")
+        if 1003 in codes:
+            return JupyterError("UNSUPPORTED_PROTOCOL", "Jupyter rejected the WebSocket data type")
+        return JupyterError("CONNECTION_FAILED", "Jupyter WebSocket disconnected")
+
+    async def send(self, message: dict[str, Any]) -> None:
+        try:
+            frame = json.dumps(message, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            size = len(frame.encode("utf-8"))
+        except (TypeError, ValueError, RecursionError):
+            raise JupyterError(
+                "INVALID_MESSAGE", "Cannot encode Jupyter WebSocket message", retryable=True
+            ) from None
+        if size > self._max_message_bytes:
+            raise JupyterError(
+                "FRAME_TOO_LARGE", "Jupyter WebSocket message exceeded the limit", retryable=True
+            )
+        try:
+            await self._socket.send(frame)
+        except ConnectionClosed as error:
+            raise self._closed_error(error) from None
+
+    async def recv(self) -> dict[str, Any]:
+        try:
+            frame = await self._socket.recv()
+        except ConnectionClosed as error:
+            raise self._closed_error(error) from None
+        if isinstance(frame, bytes):
+            raise JupyterError("UNSUPPORTED_PROTOCOL", "Jupyter binary WebSocket messages are unsupported")
+        try:
+            message = json.loads(frame, parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError):
+            raise JupyterError("INVALID_MESSAGE", "Jupyter sent invalid WebSocket JSON") from None
+        if not isinstance(message, dict):
+            raise JupyterError("INVALID_MESSAGE", "Jupyter WebSocket message must be a JSON object")
+        return message
+
+
+class JupyterClient:
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        token: SecretStr,
+        http_timeout: float,
+        max_ws_message_bytes: int,
+        transport: httpx.AsyncBaseTransport | None = None,
+        websocket_connect: Callable[..., Awaitable[ClientConnection]] = _ConnectWithoutRedirects,
+    ) -> None:
+        try:
+            parsed = httpx.URL(base_url)
+            authority = urlsplit(base_url).netloc
+        except (ValueError, httpx.InvalidURL):
+            raise JupyterError("INVALID_ARGUMENT", "Invalid Jupyter base URL") from None
+        if parsed.scheme not in {"http", "https"} or not parsed.host:
+            raise JupyterError("INVALID_ARGUMENT", "Jupyter requires an absolute HTTP(S) base URL")
+        if "@" in authority or "?" in base_url or "#" in base_url:
+            raise JupyterError("INVALID_ARGUMENT", "Jupyter base URL cannot include credentials, query or fragment")
+        secret = token.get_secret_value()
+        if not secret.strip() or not secret.isascii() or not secret.isprintable():
+            raise JupyterError("INVALID_ARGUMENT", "Jupyter requires a non-empty printable ASCII token")
+        if not math.isfinite(http_timeout) or http_timeout <= 0 or max_ws_message_bytes <= 0:
+            raise JupyterError("INVALID_ARGUMENT", "Jupyter time and message limits must be positive and finite")
+
+        self._http_timeout = http_timeout
+        self._max_ws_message_bytes = max_ws_message_bytes
+        self._websocket_connect = websocket_connect
+        self._http = httpx.AsyncClient(
+            base_url=parsed,
+            headers={"Authorization": f"token {secret}"},
+            timeout=http_timeout,
+            follow_redirects=False,
+            trust_env=False,
+            transport=transport,
+        )
+
+    async def __aenter__(self) -> JupyterClient:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        await self._http.aclose()
+
+    async def _request(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        expected: tuple[int, ...],
+        params: dict[str, str] | None = None,
+        model: dict[str, Any] | None = None,
+        missing_ok: bool = False,
+    ) -> httpx.Response:
+        attempts = 3 if method == "GET" else 1
+        try:
+            async with asyncio.timeout(self._http_timeout):
+                for attempt in range(attempts):
+                    try:
+                        response = await self._http.request(method, endpoint, params=params, json=model)
+                    except httpx.TransportError:
+                        if attempt == attempts - 1:
+                            raise
+                        await asyncio.sleep(0.05 * (attempt + 1))
+                        continue
+                    if response.status_code in expected or (missing_ok and response.status_code == 404):
+                        return response
+                    raise _status_error(response.status_code)
+        except (TimeoutError, httpx.RequestError):
+            raise JupyterError(
+                "CONNECTION_FAILED", "Jupyter HTTP request failed", retryable=method == "GET"
+            ) from None
+        raise AssertionError("Jupyter HTTP request attempts were exhausted")
+
+    @staticmethod
+    def _json(response: httpx.Response) -> Any:
+        try:
+            return response.json(parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError):
+            raise JupyterError("INVALID_MESSAGE", "Jupyter returned invalid HTTP JSON") from None
+
+    async def _object(self, method: str, endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        parsed = self._json(await self._request(method, endpoint, **kwargs))
+        if not isinstance(parsed, dict):
+            raise JupyterError("INVALID_MESSAGE", "Jupyter response must be a JSON object")
+        return parsed
+
+    async def health_check(self) -> dict[str, Any]:
+        return await self._object("GET", "api/status", expected=(200,))
+
+    async def get_contents(self, path: str, *, content: bool = True) -> dict[str, Any]:
+        endpoint = _contents_endpoint(path, allow_root=True)
+        return await self._object(
+            "GET", endpoint, expected=(200,), params={"content": "1" if content else "0"}
+        )
+
+    async def put_contents(self, path: str, model: dict[str, Any]) -> dict[str, Any]:
+        return await self._object("PUT", _contents_endpoint(path), expected=(200, 201), model=model)
+
+    async def delete_contents(self, path: str) -> None:
+        await self._request("DELETE", _contents_endpoint(path), expected=(204,), missing_ok=True)
+
+    async def list_sessions(self) -> list[dict[str, Any]]:
+        response = await self._request("GET", "api/sessions", expected=(200,))
+        parsed = self._json(response)
+        if not isinstance(parsed, list) or any(not isinstance(item, dict) for item in parsed):
+            raise JupyterError("INVALID_MESSAGE", "Jupyter sessions must be a JSON array of objects")
+        return parsed
+
+    async def create_session(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._object("POST", "api/sessions", expected=(201,), model=payload)
+
+    async def get_session(self, session_id: str) -> dict[str, Any]:
+        return await self._object("GET", f"api/sessions/{_segment(session_id)}", expected=(200,))
+
+    async def delete_session(self, session_id: str) -> None:
+        await self._request(
+            "DELETE", f"api/sessions/{_segment(session_id)}", expected=(204,), missing_ok=True
+        )
+
+    async def start_kernel(self, kernel_name: str, *, path: str | None = None) -> dict[str, Any]:
+        payload = {"name": kernel_name}
+        if path is not None:
+            _contents_endpoint(path, allow_root=True)
+            payload["path"] = path
+        return await self._object("POST", "api/kernels", expected=(201,), model=payload)
+
+    async def get_kernel(self, kernel_id: str) -> dict[str, Any]:
+        return await self._object("GET", f"api/kernels/{_segment(kernel_id)}", expected=(200,))
+
+    async def restart_kernel(self, kernel_id: str) -> dict[str, Any]:
+        return await self._object("POST", f"api/kernels/{_segment(kernel_id)}/restart", expected=(200,))
+
+    async def interrupt_kernel(self, kernel_id: str) -> None:
+        await self._request("POST", f"api/kernels/{_segment(kernel_id)}/interrupt", expected=(204,))
+
+    async def shutdown_kernel(self, kernel_id: str) -> None:
+        await self._request(
+            "DELETE", f"api/kernels/{_segment(kernel_id)}", expected=(204,), missing_ok=True
+        )
+
+    @asynccontextmanager
+    async def connect_channels(self, kernel_id: str, *, client_session_id: str) -> AsyncIterator[KernelChannels]:
+        request = self._http.build_request(
+            "GET",
+            f"api/kernels/{_segment(kernel_id)}/channels",
+            params={"session_id": client_session_id},
+        )
+        scheme = "wss" if request.url.scheme == "https" else "ws"
+        url = request.url.copy_with(scheme=scheme)
+        try:
+            socket = await self._websocket_connect(
+                str(url),
+                additional_headers={"Authorization": request.headers["Authorization"]},
+                open_timeout=self._http_timeout,
+                close_timeout=min(5.0, self._http_timeout),
+                max_size=self._max_ws_message_bytes,
+                logger=_WIRE_LOGGER,
+                **_WS_CONNECTION_OPTIONS,
+            )
+        except InvalidStatus as error:
+            raise _status_error(error.response.status_code) from None
+        except (TimeoutError, OSError, WebSocketException):
+            raise JupyterError(
+                "CONNECTION_FAILED", "Cannot open Jupyter WebSocket", retryable=True
+            ) from None
+
+        try:
+            yield KernelChannels(socket, max_message_bytes=self._max_ws_message_bytes)
+        finally:
+            await socket.close()
