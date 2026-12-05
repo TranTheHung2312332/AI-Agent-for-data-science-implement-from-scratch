@@ -1,3 +1,5 @@
+"""Load the workspace path, Jupyter connection settings, and execution limits."""
+
 import logging
 from pathlib import Path
 from typing import Annotated, Self
@@ -12,6 +14,7 @@ PositiveSeconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
 class Settings(BaseSettings):
+    """Validate settings from the environment and the project's .env file."""
     model_config = SettingsConfigDict(
         env_prefix="DSA_",
         env_file=".env",
@@ -98,4 +101,5 @@ class Settings(BaseSettings):
 
 
 def load_settings() -> Settings:
+    """Load validated settings for the application entry point."""
     return Settings()

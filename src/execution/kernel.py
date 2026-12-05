@@ -1,3 +1,5 @@
+"""Execute code in an existing Jupyter kernel and normalize its outputs."""
+
 from __future__ import annotations
 
 import asyncio
@@ -344,6 +346,10 @@ class _KernelState:
 
 
 class KernelExecutor:
+    """Serialize executions by kernel ID and track the health of each generation.
+
+    The caller owns kernel creation, restart, and shutdown.
+    """
     def __init__(
         self, client: JupyterClient, *, ready_timeout: float, interrupt_grace: float,
         max_output_bytes: int,
@@ -362,6 +368,11 @@ class KernelExecutor:
         self, *, kernel_id: str, kernel_generation: int, execution_id: UUID, code: str,
         timeout_seconds: float,
     ) -> ExecutionResult:
+        """Execute code in the current kernel generation and return an ExecutionResult.
+
+        An uncertain execution quarantines that generation. Increment the generation
+        after restarting the kernel. Task cancellation propagates after cleanup.
+        """
         if not kernel_id.strip() or type(kernel_generation) is not int or kernel_generation < 1:
             raise ValueError("A kernel ID and a positive kernel generation are required.")
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:

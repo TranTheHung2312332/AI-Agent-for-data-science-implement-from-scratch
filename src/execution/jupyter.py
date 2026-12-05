@@ -1,3 +1,5 @@
+"""Provide authenticated REST and kernel channel transport for Jupyter Server."""
+
 from __future__ import annotations
 
 import asyncio
@@ -122,6 +124,7 @@ class KernelChannels:
 
 
 class JupyterClient:
+    """Reuse an async HTTP connection pool and open kernel WebSocket channels."""
     def __init__(
         self,
         *,
@@ -177,13 +180,17 @@ class JupyterClient:
         params: dict[str, str] | None = None,
         model: dict[str, Any] | None = None,
         missing_ok: bool = False,
+        max_bytes: int | None = None,
     ) -> httpx.Response:
         attempts = 3 if method == "GET" else 1
         try:
             async with asyncio.timeout(self._http_timeout):
                 for attempt in range(attempts):
                     try:
-                        response = await self._http.request(method, endpoint, params=params, json=model)
+                        if max_bytes is None:
+                            response = await self._http.request(method, endpoint, params=params, json=model)
+                        else:
+                            response = await self._bounded_get(endpoint, params, max_bytes)
                     except httpx.TransportError:
                         if attempt == attempts - 1:
                             raise
@@ -197,6 +204,34 @@ class JupyterClient:
                 "CONNECTION_FAILED", "Jupyter HTTP request failed", retryable=method == "GET"
             ) from None
         raise AssertionError("Jupyter HTTP request attempts were exhausted")
+
+    async def _bounded_get(
+        self, endpoint: str, params: dict[str, str] | None, max_bytes: int
+    ) -> httpx.Response:
+        async with self._http.stream(
+            "GET", endpoint, params=params, headers={"Accept-Encoding": "identity"}
+        ) as response:
+            if response.status_code != 200:
+                return response
+            if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                raise JupyterError("INVALID_MESSAGE", "Expected an uncompressed Jupyter Contents response")
+            length = response.headers.get("Content-Length")
+            if length is not None:
+                try:
+                    declared_bytes = int(length)
+                except ValueError:
+                    raise JupyterError("INVALID_MESSAGE", "Invalid Jupyter Content-Length") from None
+                if declared_bytes < 0:
+                    raise JupyterError("INVALID_MESSAGE", "Invalid Jupyter Content-Length")
+                if declared_bytes > max_bytes:
+                    raise JupyterError("RESPONSE_TOO_LARGE", "Jupyter Contents response exceeds its byte limit")
+
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(body) + len(chunk) > max_bytes:
+                    raise JupyterError("RESPONSE_TOO_LARGE", "Jupyter Contents response exceeds its byte limit")
+                body.extend(chunk)
+            return httpx.Response(response.status_code, content=bytes(body))
 
     @staticmethod
     def _json(response: httpx.Response) -> Any:
@@ -212,15 +247,30 @@ class JupyterClient:
         return parsed
 
     async def health_check(self) -> dict[str, Any]:
+        """Confirm server connectivity and authentication through the status endpoint."""
         return await self._object("GET", "api/status", expected=(200,))
 
-    async def get_contents(self, path: str, *, content: bool = True) -> dict[str, Any]:
+    async def get_contents(
+        self, path: str, *, content: bool = True, max_bytes: int | None = None,
+        as_file: bool = False,
+    ) -> dict[str, Any]:
+        """Read a runtime-relative path through the Contents API.
+
+        Use content=False for metadata only and as_file=True for raw file text.
+        The optional max_bytes limit bounds the HTTP response before JSON parsing.
+        """
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+            raise JupyterError("INVALID_ARGUMENT", "Contents response limit must be a positive integer")
         endpoint = _contents_endpoint(path, allow_root=True)
+        params = {"content": "1" if content else "0"}
+        if as_file:
+            params.update(type="file", format="text")
         return await self._object(
-            "GET", endpoint, expected=(200,), params={"content": "1" if content else "0"}
+            "GET", endpoint, expected=(200,), params=params, max_bytes=max_bytes,
         )
 
     async def put_contents(self, path: str, model: dict[str, Any]) -> dict[str, Any]:
+        """Send a Contents model once and return the server's saved model."""
         return await self._object("PUT", _contents_endpoint(path), expected=(200, 201), model=model)
 
     async def delete_contents(self, path: str) -> None:
@@ -245,6 +295,7 @@ class JupyterClient:
         )
 
     async def start_kernel(self, kernel_name: str, *, path: str | None = None) -> dict[str, Any]:
+        """Create a kernel with an optional runtime-relative working directory."""
         payload = {"name": kernel_name}
         if path is not None:
             _contents_endpoint(path, allow_root=True)
@@ -261,12 +312,14 @@ class JupyterClient:
         await self._request("POST", f"api/kernels/{_segment(kernel_id)}/interrupt", expected=(204,))
 
     async def shutdown_kernel(self, kernel_id: str) -> None:
+        """Request shutdown by kernel ID. An already absent kernel is acceptable."""
         await self._request(
             "DELETE", f"api/kernels/{_segment(kernel_id)}", expected=(204,), missing_ok=True
         )
 
     @asynccontextmanager
     async def connect_channels(self, kernel_id: str, *, client_session_id: str) -> AsyncIterator[KernelChannels]:
+        """Open the kernel channels for the given client session."""
         request = self._http.build_request(
             "GET",
             f"api/kernels/{_segment(kernel_id)}/channels",

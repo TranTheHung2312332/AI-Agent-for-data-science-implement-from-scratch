@@ -1,4 +1,5 @@
 import json
+from collections.abc import AsyncIterator
 from typing import Any, cast
 from unittest import IsolatedAsyncioTestCase
 
@@ -27,6 +28,20 @@ class Socket:
         return self.inbound
 
     async def close(self) -> None:
+        self.closed = True
+
+
+class ChunkedContents(httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.reads = 0
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in (b'{"content":', b'"too large"', b"}"):
+            self.reads += 1
+            yield chunk
+
+    async def aclose(self) -> None:
         self.closed = True
 
 
@@ -108,6 +123,39 @@ class TestJupyterClient(IsolatedAsyncioTestCase):
 
         self.assertEqual(seen, ["GET", "GET", "POST"])
         self.assertFalse(error.exception.retryable)
+
+    async def test_contents_size_limit_closes_stream_before_draining_it(self) -> None:
+        stream = ChunkedContents()
+
+        def rest(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.headers.get("Accept-Encoding"), "identity")
+            return httpx.Response(200, stream=stream)
+
+        async with self.client(rest) as client:
+            with self.assertRaises(JupyterError) as error:
+                await client.get_contents("notebooks/a.ipynb", max_bytes=15)
+
+        self.assertEqual(error.exception.code, "RESPONSE_TOO_LARGE")
+        self.assertEqual(stream.reads, 2)
+        self.assertTrue(stream.closed)
+
+    async def test_bounded_contents_accepts_json_and_enforces_content_length(self) -> None:
+        async with self.client(lambda _: httpx.Response(200, json={"content": "a"})) as client:
+            self.assertEqual(
+                await client.get_contents("notebooks/a.ipynb", max_bytes=32), {"content": "a"}
+            )
+            with self.assertRaises(JupyterError) as error:
+                await client.get_contents("notebooks/a.ipynb", max_bytes=2)
+        self.assertEqual(error.exception.code, "RESPONSE_TOO_LARGE")
+
+    async def test_raw_notebook_contents_asks_for_file_text(self) -> None:
+        def rest(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(dict(request.url.params), {"content": "1", "type": "file", "format": "text"})
+            return httpx.Response(200, json={"type": "file", "format": "text", "content": "{}"})
+
+        async with self.client(rest) as client:
+            model = await client.get_contents("notebooks/a.ipynb", as_file=True, max_bytes=128)
+        self.assertEqual(model["content"], "{}")
 
     async def test_channel_rejects_binary_invalid_and_oversize_messages(self) -> None:
         socket = Socket()
