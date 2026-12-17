@@ -68,3 +68,26 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertEqual(run.status, RunStatus.FAILED)
         self.assertEqual(agent.state.status, AgentStatus.IDLE)
         self.assertIsNotNone(run.finished_at)
+
+    def test_non_stop_response_never_reaches_dispatcher(self):
+        for reason, expected in [
+            ("length", RunStatus.LIMIT_REACHED),
+            ("blocked", RunStatus.FAILED),
+            ("error", RunStatus.FAILED),
+            ("unknown", RunStatus.FAILED),
+        ]:
+            with self.subTest(reason=reason):
+                response = LLMResponse(
+                    content='<tool_call>{"name":"example","arguments":{}}</tool_call>',
+                    finish_reason=reason,
+                    token_usage=TokenUsage(input_tokens=2, output_tokens=1, total_tokens=3),
+                )
+                agent = self.make_agent(response)
+                status, answer, notification = agent.run("Hello")
+                run = agent.state.runs[-1]
+                self.assertEqual(run.status, expected)
+                self.assertEqual(status, AgentStatus.IDLE)
+                self.assertEqual(answer, "")
+                self.assertIn(reason, notification)
+                self.assertEqual(run.token_usage.total_tokens, 3)
+                agent.tool_dispatcher.execute_many.assert_not_called()

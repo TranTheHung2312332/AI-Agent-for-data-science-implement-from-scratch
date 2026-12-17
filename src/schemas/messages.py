@@ -43,9 +43,20 @@ class Message(BaseModel):
     content: str | None = None
 
 
+class FinishReason(StrEnum):
+    """Provider-independent outcome of one LLM generation."""
+
+    STOP = "stop"
+    LENGTH = "length"
+    BLOCKED = "blocked"
+    ERROR = "error"
+    UNKNOWN = "unknown"
+
+
 class LLMResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     content: str
-    finish_reason: str | None = None
+    finish_reason: FinishReason = FinishReason.UNKNOWN
+    provider_finish_reason: str | None = None
     token_usage: TokenUsage

@@ -4,7 +4,7 @@ from src.tools.dispatcher import ToolDispatcher
 
 from src.llm.base import LLMCaller
 
-from src.schemas.messages import Message, TokenUsage, MessageRole
+from src.schemas.messages import FinishReason, Message, TokenUsage, MessageRole
 
 from src.schemas.state import AgentState, AgentStatus, RunState, RunStatus
 
@@ -97,8 +97,33 @@ class Agent:
                 self.state.token_usage += response.token_usage
 
 
-                formatted_answer, warning_text, tool_calls = parse_llm_text(response.content)
                 run_state.iteration += 1
+                if run_state.iteration == 1:
+                    run_state.messages.append(Message(
+                        id=uuid4(),
+                        role=MessageRole.USER,
+                        content=user_prompt,
+                    ))
+
+                if response.finish_reason != FinishReason.STOP:
+                    formatted_answer = ""
+                    reason = response.finish_reason.value
+                    raw_reason = response.provider_finish_reason
+                    detail = f" ({raw_reason})" if raw_reason else ""
+                    system_notification += f"LLM generation ended: {reason}{detail}; no tool calls executed.\n"
+                    run_state.status = (
+                        RunStatus.LIMIT_REACHED
+                        if response.finish_reason == FinishReason.LENGTH
+                        else RunStatus.FAILED
+                    )
+                    run_state.messages.append(Message(
+                        id=uuid4(),
+                        role=MessageRole.SYSTEM,
+                        content=f"LLM generation ended: {reason}; response was not processed.",
+                    ))
+                    break
+
+                formatted_answer, warning_text, tool_calls = parse_llm_text(response.content)
 
                 if callback:
                     callback(
@@ -107,15 +132,6 @@ class Agent:
                         tool_calls=tool_calls,
                         run_state=run_state
                     )
-
-                user_message = Message(
-                    id=uuid4(),
-                    role=MessageRole.USER,
-                    content=user_prompt,
-                )
-                if run_state.iteration == 1:
-                    run_state.messages.append(user_message)
-
 
                 assistant_message = Message(
                     id=uuid4(),

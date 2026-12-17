@@ -1,10 +1,23 @@
-from src.schemas.messages import LLMResponse, TokenUsage
+from src.schemas.messages import FinishReason, LLMResponse, TokenUsage
 
 from src.llm.base import LLMCaller
 
 from urllib.request import Request, urlopen
 
 import json
+
+_FINISH_REASONS = {
+    "STOP": FinishReason.STOP,
+    "MAX_TOKENS": FinishReason.LENGTH,
+    "SAFETY": FinishReason.BLOCKED,
+    "RECITATION": FinishReason.BLOCKED,
+    "BLOCKLIST": FinishReason.BLOCKED,
+    "PROHIBITED_CONTENT": FinishReason.BLOCKED,
+    "SPII": FinishReason.BLOCKED,
+    "MALFORMED_FUNCTION_CALL": FinishReason.ERROR,
+    "UNEXPECTED_TOOL_CALL": FinishReason.ERROR,
+}
+
 
 class GeminiCaller(LLMCaller):
     def __init__(self, _api_key: str, _url: str):
@@ -51,31 +64,38 @@ class GeminiCaller(LLMCaller):
         return result
 
     def _parse(self, response: dict) -> LLMResponse:
-        c = response['candidates'][0]
+        candidates = response.get("candidates") or []
+        candidate = candidates[0] if candidates else {}
+        raw_reason = candidate.get("finishReason")
+        finish_reason = _FINISH_REASONS.get(raw_reason, FinishReason.UNKNOWN)
+        if not candidates:
+            raw_reason = (response.get("promptFeedback") or {}).get("blockReason")
+            if raw_reason and raw_reason != "BLOCK_REASON_UNSPECIFIED":
+                finish_reason = FinishReason.BLOCKED
+
         text = "".join(
             part["text"]
-            for part in c["content"]["parts"]
+            for part in (candidate.get("content") or {}).get("parts", [])
             if "text" in part and not part.get("thought", False)
         )
 
-        u = response['usageMetadata']
-        input_tokens = u['promptTokenCount']
-        output_tokens = u['candidatesTokenCount']
-        total_tokens = u['totalTokenCount']
-
-        token_usages = TokenUsage(
-            input_tokens=input_tokens, 
-            output_tokens=output_tokens, 
-            total_tokens=total_tokens
-        )
+        usage = response.get("usageMetadata") or {}
+        if finish_reason == FinishReason.STOP:
+            # Keep successful responses accountable to the token budget.
+            input_tokens = usage["promptTokenCount"]
+            total_tokens = usage["totalTokenCount"]
+        else:
+            input_tokens = usage.get("promptTokenCount", 0)
+            total_tokens = usage.get("totalTokenCount")
+        output_tokens = usage.get("candidatesTokenCount", 0)
 
         return LLMResponse(
             content=text,
-            token_usage=token_usages,
-            finish_reason=c['finishReason']
+            token_usage=TokenUsage(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=total_tokens if total_tokens is not None else input_tokens + output_tokens,
+            ),
+            finish_reason=finish_reason,
+            provider_finish_reason=raw_reason,
         )
-
-    
-
-
-            
