@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 from src.agent.core import Agent
 from src.schemas.messages import LLMResponse, TokenUsage
 from src.schemas.state import AgentStatus, RunStatus
+from src.schemas.tools import ToolResult
 
 
 class AgentRuntimeTests(unittest.TestCase):
@@ -91,3 +92,21 @@ class AgentRuntimeTests(unittest.TestCase):
                 self.assertIn(reason, notification)
                 self.assertEqual(run.token_usage.total_tokens, 3)
                 agent.tool_dispatcher.execute_many.assert_not_called()
+
+    def test_tool_call_preview_is_formatted_once(self):
+        response = LLMResponse(
+            content='<tool_call>{"name":"example","arguments":{}}</tool_call>',
+            finish_reason="stop",
+            token_usage=TokenUsage(input_tokens=2, output_tokens=1, total_tokens=3),
+        )
+        agent = self.make_agent(response, max_iterations=1)
+
+        async def execute_many(calls):
+            return [(call, ToolResult(
+                call_id=call.id, name=call.name, success=True, output="ok",
+            )) for call in calls]
+
+        agent.tool_dispatcher.execute_many.side_effect = execute_many
+        _, answer, _ = agent.run("Hello")
+        self.assertEqual(answer.lower().count("call example("), 1)
+        self.assertEqual(len(agent.state.runs[-1].tool_results), 1)

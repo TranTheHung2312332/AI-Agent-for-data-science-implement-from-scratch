@@ -9,7 +9,7 @@ from src.schemas.messages import FinishReason, Message, TokenUsage, MessageRole
 from src.schemas.state import AgentState, AgentStatus, RunState, RunStatus
 
 from src.agent.parser import parse_llm_text
-from src.agent.formatter import format_tool_result, format_arguments
+from src.agent.formatter import format_tool_result
 
 from uuid import uuid4
 
@@ -155,7 +155,6 @@ class Agent:
                     run_state.messages.append(tool_message)
                     tool_messages.append(tool_message)
 
-                    formatted_answer += f"\nCall {tool_call.name}({format_arguments(tool_call.arguments)})"
 
 
                 if warning_text:
