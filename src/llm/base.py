@@ -1,5 +1,6 @@
-import json
-from urllib.request import HTTPError
+import socket
+from http.client import IncompleteRead
+from urllib.error import HTTPError, URLError
 
 from src.schemas.messages import LLMResponse
 
@@ -8,6 +9,13 @@ import random
 
 
 _RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+
+
+def _is_retryable_network_error(error: BaseException) -> bool:
+    reason = error.reason if isinstance(error, URLError) else error
+    if isinstance(reason, socket.gaierror):
+        return reason.errno == socket.EAI_AGAIN
+    return isinstance(reason, (TimeoutError, ConnectionError, IncompleteRead))
 
 class LLMCaller:
     def __init__(self, api_key: str, url: str, headers: dict = None, timeout: int = 180, max_attempts: int = 5, base_delay: float = 2.0, max_delay: float = 30.0):
@@ -42,18 +50,15 @@ class LLMCaller:
 
             except HTTPError as e:
                 if e.code not in _RETRYABLE_STATUS_CODES or attempt == self.max_attempts - 1:
-                    raise e
+                    raise
 
-                backoff = min(self.max_delay, self.base_delay * 2 ** attempt)
-                delay = random.uniform(0, backoff)
+            except (URLError, TimeoutError, ConnectionError, IncompleteRead, socket.gaierror) as e:
+                if not _is_retryable_network_error(e) or attempt == self.max_attempts - 1:
+                    raise
 
-
-                print(f"\033[33mSystem: Failed to call API, retry after {delay}s\033[0m")
-                time.sleep(delay)
+            backoff = min(self.max_delay, self.base_delay * 2 ** attempt)
+            delay = random.uniform(0, backoff)
+            print(f"\033[33mSystem: Failed to call API, retry after {delay}s\033[0m")
+            time.sleep(delay)
 
         return self._parse(response)
-                
-                
-
-
-    
