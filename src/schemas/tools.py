@@ -34,7 +34,7 @@ class ToolDefinition(_ToolModel):
         description="JSON Schema for the tool's arguments. The default accepts no arguments.",
     )
 
-    timeout: int = Field(default=60.0, gt=0)
+    timeout: float = Field(default=60.0, gt=0)
     retryable: bool = Field(default=False)
     max_attempts: int = Field(default=1, ge=1, le=5)
     
