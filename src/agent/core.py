@@ -67,27 +67,22 @@ class Agent:
         )
 
         self.state.runs.append(run_state)
-        self.state.status = AgentStatus.RUNNING
-
         formatted_answer = ''
         system_notification = ''
 
-        while True:
-            if run_state.status in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELED}:
-                break
+        try:
+            self.state.status = AgentStatus.RUNNING
 
-            if self.state.token_usage.total_tokens >= self.relative_max_tokens_per_conv:
-                system_notification += "Session has reached limit number of tokens\n"
-                run_state.status = RunStatus.LIMIT_REACHED
-                self.state.status = AgentStatus.STOPPED
-                break
+            while run_state.status == RunStatus.RUNNING:
+                if self.state.token_usage.total_tokens >= self.relative_max_tokens_per_conv:
+                    run_state.status = RunStatus.LIMIT_REACHED
+                    break
 
-            if run_state.token_usage.total_tokens >= self.relative_max_tokens_per_run:
-                system_notification += "Run has reached limit number of tokens\n"
-                run_state.status = RunStatus.LIMIT_REACHED
-                break
+                if run_state.token_usage.total_tokens >= self.relative_max_tokens_per_run:
+                    system_notification += "Run has reached limit number of tokens\n"
+                    run_state.status = RunStatus.LIMIT_REACHED
+                    break
 
-            try:
                 history = self._get_history(current_run_id=run_state.id)
 
                 run_context = self._get_run_context(run_state)
@@ -145,8 +140,8 @@ class Agent:
                     tool_messages.append(tool_message)
 
                     formatted_answer += f"\nCall {tool_call.name}({format_arguments(tool_call.arguments)})"
-                    
-                
+
+
                 if warning_text:
                     warning_message = Message(
                         id=uuid4(),
@@ -160,27 +155,35 @@ class Agent:
                     if run_state.iteration == self.max_iterations:
                         system_notification += "Run has reached limit number of iterations\n"
                         run_state.status = RunStatus.LIMIT_REACHED
-                    
+
                 else:
                     run_state.status = RunStatus.COMPLETED
-                
-            except KeyboardInterrupt as e:
-                system_notification += "Stopped run\n"
-                run_state.status = RunStatus.CANCELED
 
-            except Exception as e:
-                system_notification += f"Failed: {type(e).__name__}: {e}\n"
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            system_notification += "Stopped run\n"
+            run_state.status = RunStatus.CANCELED
+
+        except Exception as e:
+            system_notification += f"Failed: {type(e).__name__}: {e}\n"
+            run_state.status = RunStatus.FAILED
+
+        finally:
+            if run_state.status == RunStatus.RUNNING:
                 run_state.status = RunStatus.FAILED
 
-        run_state.finished_at = datetime.now(UTC)
+            run_state.finished_at = datetime.now(UTC)
 
-        if self.state.status == AgentStatus.RUNNING:
-            self.state.status = AgentStatus.IDLE
+            if self.state.token_usage.total_tokens >= self.relative_max_tokens_per_conv:
+                system_notification += "Session has reached limit number of tokens\n"
+                self.state.status = AgentStatus.STOPPED
+            elif self.state.status == AgentStatus.RUNNING:
+                self.state.status = AgentStatus.IDLE
 
-        if 0.9 <= (remaining_rate := self.state.token_usage.total_tokens / self.relative_max_tokens_per_conv) <= 1:
-            system_notification += f"Used {remaining_rate * 100:.2f}% max tokens\n"
+        if self.relative_max_tokens_per_conv > 0:
+            used_rate = self.state.token_usage.total_tokens / self.relative_max_tokens_per_conv
+            if 0.9 <= used_rate <= 1:
+                system_notification += f"Used {used_rate * 100:.2f}% max tokens\n"
 
-        
         return self.state.status, formatted_answer, system_notification
 
 

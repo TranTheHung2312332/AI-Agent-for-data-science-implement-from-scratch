@@ -1,0 +1,70 @@
+"""Offline tests for the agent run lifecycle."""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from src.agent.core import Agent
+from src.schemas.messages import LLMResponse, TokenUsage
+from src.schemas.state import AgentStatus, RunStatus
+
+
+class AgentRuntimeTests(unittest.TestCase):
+    def make_agent(self, response=None, **kwargs):
+        caller = Mock()
+        caller.call.return_value = response or LLMResponse(
+            content="Done",
+            finish_reason="stop",
+            token_usage=TokenUsage(input_tokens=2, output_tokens=1, total_tokens=3),
+        )
+        dispatcher = SimpleNamespace(
+            tool_registry=SimpleNamespace(list_tools=Mock(return_value=[])),
+            execute_many=AsyncMock(return_value=[]),
+        )
+        return Agent(dispatcher, caller, **kwargs)
+
+    def test_completed_run_preserves_status_at_conversation_limit(self):
+        agent = self.make_agent(relative_max_tokens_per_conv=3)
+        status, answer, notification = agent.run("Hello")
+        run = agent.state.runs[-1]
+        self.assertEqual(run.status, RunStatus.COMPLETED)
+        self.assertEqual(status, AgentStatus.STOPPED)
+        self.assertEqual(answer, "Done")
+        self.assertIsNotNone(run.finished_at)
+        self.assertIn("Session has reached", notification)
+
+    def test_iteration_limit_ends_run_without_another_request(self):
+        response = LLMResponse(
+            content='<tool_call>{"name":"example","arguments":{}}</tool_call>',
+            finish_reason="stop",
+            token_usage=TokenUsage(input_tokens=2, output_tokens=1, total_tokens=3),
+        )
+        agent = self.make_agent(response, max_iterations=1)
+        status, _, _ = agent.run("Hello")
+        run = agent.state.runs[-1]
+        self.assertEqual(run.status, RunStatus.LIMIT_REACHED)
+        self.assertEqual(status, AgentStatus.IDLE)
+        self.assertEqual(run.iteration, 1)
+        agent.llm_caller.call.assert_called_once()
+        self.assertIsNotNone(run.finished_at)
+
+    def test_failure_or_cancel_is_not_overwritten_by_budget(self):
+        for error, expected in [(RuntimeError("callback failed"), RunStatus.FAILED),
+                                (KeyboardInterrupt(), RunStatus.CANCELED)]:
+            with self.subTest(expected=expected):
+                agent = self.make_agent(relative_max_tokens_per_conv=3)
+                status, _, _ = agent.run("Hello", callback=Mock(side_effect=error))
+                run = agent.state.runs[-1]
+                self.assertEqual(run.status, expected)
+                self.assertEqual(status, AgentStatus.STOPPED)
+                self.assertIsNotNone(run.finished_at)
+
+    def test_finally_runs_when_base_exception_propagates(self):
+        agent = self.make_agent()
+        agent.llm_caller.call.side_effect = SystemExit(1)
+        with self.assertRaises(SystemExit):
+            agent.run("Hello")
+        run = agent.state.runs[-1]
+        self.assertEqual(run.status, RunStatus.FAILED)
+        self.assertEqual(agent.state.status, AgentStatus.IDLE)
+        self.assertIsNotNone(run.finished_at)
