@@ -90,7 +90,12 @@ class TestJupyterClient(IsolatedAsyncioTestCase):
         )
 
     async def test_handles_http_status_and_json_without_exposing_response(self) -> None:
-        for status, expected_code in [(401, "AUTH_FAILED"), (403, "AUTH_FAILED"), (404, "NOT_FOUND")]:
+        for status, expected_code in (
+            (401, "AUTH_FAILED"),
+            (403, "AUTH_FAILED"),
+            (404, "NOT_FOUND"),
+            (409, "CONFLICT"),
+        ):
             with self.subTest(status=status):
                 async with self.client(lambda _: httpx.Response(status, text="test-secret")) as client:
                     with self.assertRaises(JupyterError) as error:

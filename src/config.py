@@ -2,11 +2,14 @@
 
 import logging
 from pathlib import Path
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, Field, PositiveInt, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+import os
+from dotenv import load_dotenv
 
 
 DEFAULT_JUPYTER_URL = "http://127.0.0.1:8888"
@@ -42,6 +45,31 @@ class Settings(BaseSettings):
     verification_timeout_seconds: PositiveSeconds = 600
     max_notebook_bytes: PositiveInt = 32 * 1024**2
     log_level: str = "INFO"
+
+    load_dotenv(".env")
+    API_KEY: str | None = os.getenv("GEMINI_API_KEY")
+    llm_provider: Literal["gemini", "openrouter", "fpt"] = os.getenv("DSA_LLM_PROVIDER")
+    openrouter_api_key: SecretStr | None = Field(
+        None, validation_alias=AliasChoices("DSA_OPENROUTER_API_KEY", "OPENROUTER_API_KEY")
+    )
+    openrouter_model: str = Field(
+        "openrouter/free", validation_alias=AliasChoices("DSA_OPENROUTER_MODEL", "OPENROUTER_MODEL")
+    )
+
+    fpt_api_key: SecretStr | None = Field(
+        None, validation_alias=AliasChoices("DSA_FPT_API_KEY", "FPT_API_KEY")
+    )
+    fpt_model: str = Field(
+        "VN:DeepSeek-V4.1-Flash",
+        validation_alias=AliasChoices("DSA_FPT_MODEL", "FPT_MODEL"),
+    )
+    fpt_max_tokens: PositiveInt = Field(
+        8192, validation_alias=AliasChoices("DSA_FPT_MAX_TOKENS", "FPT_MAX_TOKENS")
+    )
+    fpt_temperature: float = Field(
+        1.0, ge=0, le=2, allow_inf_nan=False,
+        validation_alias=AliasChoices("DSA_FPT_TEMPERATURE", "FPT_TEMPERATURE"),
+    )
 
     @field_validator("workspace_root")
     @classmethod

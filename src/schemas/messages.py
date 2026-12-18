@@ -1,8 +1,17 @@
 from enum import StrEnum
 
-from pydantic import BaseModel, Field, ConfigDict, model_validator
+from pydantic import BaseModel, Field, ConfigDict, model_validator, AfterValidator, AwareDatetime
+
+from typing import Annotated
 
 from uuid import UUID
+
+from datetime import datetime, UTC
+
+def _utc(value: datetime) -> datetime:
+    return value.astimezone(UTC)
+
+_Timestamp = Annotated[AwareDatetime, AfterValidator(_utc)]
 
 
 class MessageRole(StrEnum):
@@ -10,6 +19,26 @@ class MessageRole(StrEnum):
     USER = "user"
     ASSISTANT = "assistant"
     TOOL = "tool"
+
+
+class Message(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    created_at: _Timestamp
+
+    id: UUID
+    role: MessageRole
+    content: str | None = None
+
+
+class FinishReason(StrEnum):
+    """Provider-independent outcome of one LLM generation."""
+
+    STOP = "stop"
+    LENGTH = "length"
+    BLOCKED = "blocked"
+    ERROR = "error"
+    UNKNOWN = "unknown"
 
 class TokenUsage(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
@@ -33,24 +62,6 @@ class TokenUsage(BaseModel):
         self.total_tokens += other.total_tokens
 
         return self
-
-
-class Message(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: UUID
-    role: MessageRole
-    content: str | None = None
-
-
-class FinishReason(StrEnum):
-    """Provider-independent outcome of one LLM generation."""
-
-    STOP = "stop"
-    LENGTH = "length"
-    BLOCKED = "blocked"
-    ERROR = "error"
-    UNKNOWN = "unknown"
 
 
 class LLMResponse(BaseModel):

@@ -12,7 +12,6 @@ from src.schemas.execution import (
     ExecutionResult,
     ExecutionStatus,
     KernelHealth,
-    KernelSession,
     NotebookRunResult,
     PersistenceStatus,
     StreamOutput,
@@ -77,19 +76,20 @@ class ExecutionSchemaTests(TestCase):
 
     def test_paths_and_timestamps(self) -> None:
         values = {
+            "verification_id": uuid4(),
             "project_id": uuid4(),
             "notebook_id": uuid4(),
-            "notebook_path": "notebooks/analysis.ipynb",
-            "session_id": "s:1",
-            "kernel_id": "k:1",
-            "kernel_name": "python3",
-            "generation": 1,
-            "health": KernelHealth.READY,
-            "created_at": "2026-12-04T07:00:00+07:00",
+            "source_revision": REVISION,
+            "status": VerificationStatus.PASSED,
+            "started_at": "2026-12-04T07:00:00+07:00",
+            "finished_at": TIMESTAMP,
+            "duration_ms": 0,
+            "verified_notebook_path": "notebooks/analysis.ipynb",
+            "executed_cells": 1,
         }
-        session = KernelSession.model_validate(values)
-        self.assertEqual(session.created_at, TIMESTAMP)
-        self.assertIs(session.created_at.tzinfo, UTC)
+        verification = VerificationResult.model_validate(values)
+        self.assertEqual(verification.started_at, TIMESTAMP)
+        self.assertIs(verification.started_at.tzinfo, UTC)
 
         for path in (
             "/analysis.ipynb",
@@ -103,9 +103,9 @@ class ExecutionSchemaTests(TestCase):
             "notebooks/analysis\x00.ipynb",
         ):
             with self.subTest(path=path), self.assertRaises(ValidationError):
-                KernelSession.model_validate({**values, "notebook_path": path})
+                VerificationResult.model_validate({**values, "verified_notebook_path": path})
         with self.assertRaises(ValidationError):
-            KernelSession.model_validate({**values, "created_at": datetime(2026, 12, 4)})
+            VerificationResult.model_validate({**values, "started_at": datetime(2026, 12, 4)})
 
     def test_outputs_roundtrip_as_json(self) -> None:
         result = execution(

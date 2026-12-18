@@ -55,7 +55,7 @@ class Agent:
         return self.llm_caller.call(prompt) 
 
         
-    def run(self, user_prompt: str, callback = None) -> tuple[AgentStatus, str, str]:
+    def run(self, user_prompt: str, callback = None) -> tuple[RunState, str, str]:
         if self.state.status != AgentStatus.IDLE:
             raise RuntimeError(f"Agent {self.state.id} cannot launch a new run because its current status is {self.state.status}")
 
@@ -199,7 +199,7 @@ class Agent:
             if 0.9 <= used_rate <= 1:
                 system_notification += f"Used {used_rate * 100:.2f}% max tokens\n"
 
-        return self.state.status, formatted_answer, system_notification
+        return run_state, formatted_answer, system_notification
 
 
     def _get_run_context(self, run_state: RunState):
@@ -209,29 +209,11 @@ class Agent:
             if m.role != MessageRole.USER
         )
             
-    def _get_history(self, current_run_id: UUID=None, get_failed: bool=False):
-        history = []
+    def _get_history(self):
+        ...
 
-        for run in self.state.runs:
-            if run.id == current_run_id:
-                continue
 
-            if run.status == RunStatus.FAILED:
-                if get_failed:
-                    history.append(
-                        f"----At {run.started_at}; Status FAILED----\n"
-                    )
-                continue
-
-            messages = "\n".join(
-                f"[{m.role}]: {m.content}"
-                for m in run.messages
-            )
-
-            history.append(
-                f"----At {run.started_at}; Status {run.status}----\n{messages}"
-            )
-
-        return "\n\n".join(history)
+    def _create_prompt(self):
+        ...
             
             

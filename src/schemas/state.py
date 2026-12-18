@@ -48,6 +48,11 @@ class AgentStatus(StrEnum):
     STOPPED = "stopped"
     FAILED = "failed"
 
+class AgentRole(StrEnum):
+    PLANNER = "planner"
+    WORKER = "worker"
+    VALIDATOR = "validator"
+
 class AgentState(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -55,6 +60,7 @@ class AgentState(BaseModel):
     )
 
     id: UUID
+    role: AgentRole
     status: AgentStatus = AgentStatus.IDLE
     token_usage: TokenUsage
     runs: list[RunState] = []

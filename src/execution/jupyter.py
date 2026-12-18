@@ -40,7 +40,7 @@ def _status_error(status: int) -> JupyterError:
     if status == 404:
         return JupyterError("NOT_FOUND", "Jupyter resource was not found", status_code=status)
     if status == 409:
-        return JupyterError("SESSION_CONFLICT", "Jupyter reported a conflict", status_code=status)
+        return JupyterError("CONFLICT", "Jupyter reported a conflict", status_code=status)
     return JupyterError("HTTP_ERROR", f"Jupyter returned HTTP {status}", status_code=status)
 
 
@@ -276,24 +276,6 @@ class JupyterClient:
     async def delete_contents(self, path: str) -> None:
         await self._request("DELETE", _contents_endpoint(path), expected=(204,), missing_ok=True)
 
-    async def list_sessions(self) -> list[dict[str, Any]]:
-        response = await self._request("GET", "api/sessions", expected=(200,))
-        parsed = self._json(response)
-        if not isinstance(parsed, list) or any(not isinstance(item, dict) for item in parsed):
-            raise JupyterError("INVALID_MESSAGE", "Jupyter sessions must be a JSON array of objects")
-        return parsed
-
-    async def create_session(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return await self._object("POST", "api/sessions", expected=(201,), model=payload)
-
-    async def get_session(self, session_id: str) -> dict[str, Any]:
-        return await self._object("GET", f"api/sessions/{_segment(session_id)}", expected=(200,))
-
-    async def delete_session(self, session_id: str) -> None:
-        await self._request(
-            "DELETE", f"api/sessions/{_segment(session_id)}", expected=(204,), missing_ok=True
-        )
-
     async def start_kernel(self, kernel_name: str, *, path: str | None = None) -> dict[str, Any]:
         """Create a kernel with an optional runtime-relative working directory."""
         payload = {"name": kernel_name}
@@ -319,7 +301,7 @@ class JupyterClient:
 
     @asynccontextmanager
     async def connect_channels(self, kernel_id: str, *, client_session_id: str) -> AsyncIterator[KernelChannels]:
-        """Open the kernel channels for the given client session."""
+        """Open the kernel channels using the wire protocol client identifier."""
         request = self._http.build_request(
             "GET",
             f"api/kernels/{_segment(kernel_id)}/channels",

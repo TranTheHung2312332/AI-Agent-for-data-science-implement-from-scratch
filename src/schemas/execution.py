@@ -85,18 +85,6 @@ class VerificationStatus(StrEnum):
     ERROR = "error"
 
 
-class KernelSession(_Contract):
-    project_id: UUID
-    notebook_id: UUID
-    notebook_path: _NotebookPath
-    session_id: _Nonblank
-    kernel_id: _Nonblank
-    kernel_name: _Nonblank
-    generation: _Generation
-    health: KernelHealth
-    created_at: _Timestamp
-
-
 class ExecutionRequest(_Contract):
     project_id: UUID
     notebook_id: UUID
