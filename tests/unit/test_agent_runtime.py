@@ -5,8 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from src.agent.core import Agent
-from src.schemas.messages import LLMResponse, TokenUsage
-from src.schemas.state import AgentStatus, RunStatus
+from src.schemas.llm import LLMResponse, TokenUsage
+from src.schemas.agent import AgentStatus
+from src.schemas.run import RunStatus
 from src.schemas.tools import ToolResult
 
 

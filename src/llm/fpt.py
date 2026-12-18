@@ -4,7 +4,7 @@ import json
 from urllib.request import Request, urlopen
 
 from src.llm.base import LLMCaller
-from src.schemas.messages import FinishReason, LLMResponse, TokenUsage
+from src.schemas.llm import FinishReason, LLMResponse, TokenUsage
 
 
 _FINISH_REASONS = {

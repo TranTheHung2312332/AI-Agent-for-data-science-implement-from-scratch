@@ -10,7 +10,7 @@ from src.llm.fpt import FPTCaller
 
 from src.agent.core import Agent
 
-from src.schemas.state import AgentStatus
+from src.schemas.agent import AgentStatus
 
 
 def create_llm_caller(config: Settings) -> LLMCaller:

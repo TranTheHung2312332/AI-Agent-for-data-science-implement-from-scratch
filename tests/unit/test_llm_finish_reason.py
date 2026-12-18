@@ -4,7 +4,7 @@ import unittest
 
 from src.llm.gemini import GeminiCaller
 from src.llm.openrouter import OpenRouterCaller
-from src.schemas.messages import FinishReason
+from src.schemas.llm import FinishReason
 
 
 class FinishReasonTests(unittest.TestCase):

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from src.llm.fpt import FPTCaller
-from src.schemas.messages import FinishReason
+from src.schemas.llm import FinishReason
 
 
 def completion(reason="stop", content="Answer"):

@@ -1,4 +1,3 @@
-from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import PureWindowsPath
 from typing import Annotated, Literal, Self
@@ -6,7 +5,6 @@ from uuid import UUID
 
 from pydantic import (
     AfterValidator,
-    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -14,15 +12,7 @@ from pydantic import (
     model_validator,
 )
 
-
-def _require_nonblank(value: str) -> str:
-    if not value.strip():
-        raise ValueError("must not be blank")
-    return value
-
-
-def _as_utc(value: datetime) -> datetime:
-    return value.astimezone(UTC)
+from src.schemas.common import NonBlankText, NonNegativeInt, Sha256, Timestamp
 
 
 def _validate_notebook_path(value: str) -> str:
@@ -39,11 +29,7 @@ def _validate_notebook_path(value: str) -> str:
     return value
 
 
-_Nonblank = Annotated[str, AfterValidator(_require_nonblank)]
-_Timestamp = Annotated[AwareDatetime, AfterValidator(_as_utc)]
 _NotebookPath = Annotated[str, AfterValidator(_validate_notebook_path)]
-_Sha256 = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]+$")]
-_Count = Annotated[int, Field(ge=0, strict=True)]
 _Generation = Annotated[int, Field(ge=1, strict=True)]
 _Duration = Annotated[float, Field(ge=0)]
 
@@ -88,8 +74,8 @@ class VerificationStatus(StrEnum):
 class ExecutionRequest(_Contract):
     project_id: UUID
     notebook_id: UUID
-    cell_id: _Nonblank
-    expected_revision: _Sha256 | None = None
+    cell_id: NonBlankText
+    expected_revision: Sha256 | None = None
     timeout_seconds: Annotated[float, Field(gt=0)] | None = None
 
 
@@ -109,12 +95,12 @@ class ExecuteOutput(_Contract):
     output_type: Literal["execute_result"] = "execute_result"
     data: dict[str, JsonValue]
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
-    execution_count: _Count | None = None
+    execution_count: NonNegativeInt | None = None
 
 
 class ErrorOutput(_Contract):
     output_type: Literal["error"] = "error"
-    ename: _Nonblank
+    ename: NonBlankText
     evalue: str
     traceback: list[str]
 
@@ -126,26 +112,26 @@ NotebookOutput = Annotated[
 
 
 class ExecutionError(_Contract):
-    code: _Nonblank
-    message: Annotated[_Nonblank, Field(max_length=4096)]
-    ename: _Nonblank | None = None
+    code: NonBlankText
+    message: Annotated[NonBlankText, Field(max_length=4096)]
+    ename: NonBlankText | None = None
     traceback: list[str] = Field(default_factory=list)
     retryable: bool = False
 
 
 class ExecutionResult(_Contract):
     execution_id: UUID
-    kernel_id: _Nonblank
+    kernel_id: NonBlankText
     kernel_generation: _Generation
-    request_msg_id: _Nonblank
+    request_msg_id: NonBlankText
     status: ExecutionStatus
     kernel_health: KernelHealth
-    started_at: _Timestamp
-    finished_at: _Timestamp
+    started_at: Timestamp
+    finished_at: Timestamp
     duration_ms: _Duration
-    execution_count: _Count | None = None
+    execution_count: NonNegativeInt | None = None
     outputs: list[NotebookOutput] = Field(default_factory=list)
-    output_bytes: _Count = 0
+    output_bytes: NonNegativeInt = 0
     truncated: bool = False
     warnings: list[str] = Field(default_factory=list)
     error: ExecutionError | None = None
@@ -166,16 +152,16 @@ class ExecutionRecord(_Contract):
     execution_id: UUID
     project_id: UUID
     notebook_id: UUID
-    cell_id: _Nonblank
-    notebook_revision_before: _Sha256
-    source_sha256: _Sha256
+    cell_id: NonBlankText
+    notebook_revision_before: Sha256
+    source_sha256: Sha256
     result: ExecutionResult | None = None
     persistence_status: PersistenceStatus = PersistenceStatus.PENDING
-    notebook_revision_after: _Sha256 | None = None
+    notebook_revision_after: Sha256 | None = None
     artifact_ids: list[UUID] = Field(default_factory=list)
     persistence_error: ExecutionError | None = None
-    created_at: _Timestamp
-    updated_at: _Timestamp
+    created_at: Timestamp
+    updated_at: Timestamp
 
     @model_validator(mode="after")
     def _check_record(self) -> Self:
@@ -199,8 +185,8 @@ class NotebookRunResult(_Contract):
     notebook_id: UUID
     records: list[ExecutionRecord]
     completed: bool
-    failed_cell_id: _Nonblank | None = None
-    stop_reason: _Nonblank | None = None
+    failed_cell_id: NonBlankText | None = None
+    stop_reason: NonBlankText | None = None
 
     @model_validator(mode="after")
     def _check_records(self) -> Self:
@@ -225,17 +211,17 @@ class VerificationResult(_Contract):
     verification_id: UUID
     project_id: UUID
     notebook_id: UUID
-    source_revision: _Sha256
+    source_revision: Sha256
     status: VerificationStatus
-    started_at: _Timestamp
-    finished_at: _Timestamp
+    started_at: Timestamp
+    finished_at: Timestamp
     duration_ms: _Duration
     verified_notebook_path: _NotebookPath | None = None
-    executed_cells: _Count
-    failed_cell_id: _Nonblank | None = None
+    executed_cells: NonNegativeInt
+    failed_cell_id: NonBlankText | None = None
     error: ExecutionError | None = None
     warnings: list[str] = Field(default_factory=list)
-    dataset_checksums: dict[_Nonblank, _Sha256] = Field(default_factory=dict)
+    dataset_checksums: dict[NonBlankText, Sha256] = Field(default_factory=dict)
     environment: dict[str, JsonValue] = Field(default_factory=dict)
 
     @model_validator(mode="after")

@@ -2,7 +2,7 @@ import socket
 from http.client import IncompleteRead
 from urllib.error import HTTPError, URLError
 
-from src.schemas.messages import LLMResponse
+from src.schemas.llm import LLMResponse
 
 import time
 import random

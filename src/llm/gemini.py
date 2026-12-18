@@ -1,4 +1,4 @@
-from src.schemas.messages import FinishReason, LLMResponse, TokenUsage
+from src.schemas.llm import FinishReason, LLMResponse, TokenUsage
 
 from src.llm.base import LLMCaller
 

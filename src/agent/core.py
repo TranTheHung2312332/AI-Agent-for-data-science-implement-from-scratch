@@ -4,9 +4,11 @@ from src.tools.dispatcher import ToolDispatcher
 
 from src.llm.base import LLMCaller
 
-from src.schemas.messages import FinishReason, Message, TokenUsage, MessageRole
+from src.schemas.llm import FinishReason, TokenUsage
+from src.schemas.messages import Message, MessageRole
 
-from src.schemas.state import AgentState, AgentStatus, RunState, RunStatus
+from src.schemas.agent import AgentState, AgentStatus
+from src.schemas.run import RunState, RunStatus
 
 from src.agent.parser import parse_llm_text
 from src.agent.formatter import format_tool_result

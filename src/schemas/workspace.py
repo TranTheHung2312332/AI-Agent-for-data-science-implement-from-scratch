@@ -1,12 +1,13 @@
 """Define project metadata and shared rules for runtime-relative paths."""
 
-from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import PureWindowsPath
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+
+from src.schemas.common import NonBlankText, NonNegativeInt, Sha256, Timestamp
 
 
 def validate_runtime_path(value: str) -> str:
@@ -20,16 +21,6 @@ def validate_runtime_path(value: str) -> str:
     except UnicodeEncodeError:
         raise ValueError("runtime path must be valid UTF-8") from None
     return value
-
-
-def _nonblank(value: str) -> str:
-    if not value.strip():
-        raise ValueError("must not be blank")
-    return value
-
-
-def _utc(value: datetime) -> datetime:
-    return value.astimezone(UTC)
 
 
 def _dataset_path(value: str) -> str:
@@ -46,10 +37,6 @@ def _artifact_path(value: str) -> str:
     return value
 
 
-_Nonblank = Annotated[str, AfterValidator(_nonblank)]
-_Timestamp = Annotated[AwareDatetime, AfterValidator(_utc)]
-_SizeBytes = Annotated[int, Field(ge=0, strict=True)]
-_Sha256 = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]+$")]
 
 
 class _WorkspaceModel(BaseModel):
@@ -59,8 +46,8 @@ class _WorkspaceModel(BaseModel):
 class ProjectInfo(_WorkspaceModel):
     """Persist the project UUID, display name, and creation time."""
     id: UUID
-    name: _Nonblank
-    created_at: _Timestamp
+    name: NonBlankText
+    created_at: Timestamp
     schema_version: Literal[1] = 1
 
 
@@ -69,10 +56,10 @@ class DatasetInfo(_WorkspaceModel):
     id: UUID
     project_id: UUID
     path: Annotated[str, AfterValidator(_dataset_path)]
-    size_bytes: _SizeBytes
-    sha256: _Sha256
-    registered_at: _Timestamp
-    media_type: _Nonblank | None = None
+    size_bytes: NonNegativeInt
+    sha256: Sha256
+    registered_at: Timestamp
+    media_type: NonBlankText | None = None
 
 
 class ArtifactKind(StrEnum):
@@ -89,11 +76,11 @@ class ArtifactInfo(_WorkspaceModel):
     id: UUID
     project_id: UUID
     path: Annotated[str, AfterValidator(_artifact_path)]
-    media_type: _Nonblank
-    size_bytes: _SizeBytes
-    sha256: _Sha256
-    created_at: _Timestamp
+    media_type: NonBlankText
+    size_bytes: NonNegativeInt
+    sha256: Sha256
+    created_at: Timestamp
     notebook_id: UUID | None = None
-    cell_id: _Nonblank | None = None
+    cell_id: NonBlankText | None = None
     execution_id: UUID | None = None
     kind: ArtifactKind

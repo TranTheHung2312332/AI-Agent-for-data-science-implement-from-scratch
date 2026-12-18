@@ -1,13 +1,14 @@
 """Define the application views of notebook metadata and cells."""
 
-from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Self
 from uuid import UUID
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from src.schemas.workspace import validate_runtime_path
+
+from src.schemas.common import NonBlankText, NonNegativeInt, Sha256, Timestamp
 
 
 def _notebook_path(path: str) -> str:
@@ -17,21 +18,8 @@ def _notebook_path(path: str) -> str:
     return path
 
 
-def _nonblank(value: str) -> str:
-    if not value.strip():
-        raise ValueError("must not be blank")
-    return value
-
-
-def _utc(value: datetime) -> datetime:
-    return value.astimezone(UTC)
-
-
 _NotebookPath = Annotated[str, AfterValidator(_notebook_path)]
-_Sha256 = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]+$")]
-_Count = Annotated[int, Field(ge=0, strict=True)]
 _CellId = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
-_Timestamp = Annotated[AwareDatetime, AfterValidator(_utc)]
 
 
 class _NotebookContract(BaseModel):
@@ -49,10 +37,10 @@ class NotebookInfo(_NotebookContract):
     id: UUID
     project_id: UUID
     path: _NotebookPath
-    revision: _Sha256
-    cell_count: _Count
-    kernel_name: Annotated[str, AfterValidator(_nonblank)]
-    last_modified: _Timestamp | None = None
+    revision: Sha256
+    cell_count: NonNegativeInt
+    kernel_name: NonBlankText
+    last_modified: Timestamp | None = None
 
 
 class CellInfo(_NotebookContract):
@@ -60,10 +48,10 @@ class CellInfo(_NotebookContract):
     id: _CellId
     cell_type: CellType
     source: str
-    source_sha256: _Sha256
-    execution_count: _Count | None = None
+    source_sha256: Sha256
+    execution_count: NonNegativeInt | None = None
     has_output: bool
-    index: _Count
+    index: NonNegativeInt
 
     @model_validator(mode="after")
     def check_non_code_cell(self) -> Self:
