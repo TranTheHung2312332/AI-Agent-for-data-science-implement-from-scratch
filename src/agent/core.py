@@ -2,12 +2,14 @@ from src.tools.dispatcher import ToolDispatcher
 
 from src.llm.base import LLMCaller
 
-from src.schemas.llm import FinishReason, TokenUsage
+from src.schemas.llm import FinishReason, TokenUsage, LLMResponse
 from src.schemas.messages import Message, MessageRole
 
 from src.schemas.agent import AgentRole, AgentState, AgentStatus
 from src.schemas.iteration import IterationState
 from src.schemas.run import RunState, RunStatus
+
+from src.schemas.tools import ToolCall
 
 from src.agent.parser import parse_llm_text
 from src.agent.formatter import format_tool_result
@@ -227,33 +229,9 @@ class Agent:
                 run_state.status = RunStatus.LIMIT_REACHED
                 break
 
-            history = self._get_history(current_run_id=run_state.id)
-            run_context = self._get_run_context(run_state)
+            current_iteration = self._start_iteration(run_state)
 
-            current_iteration = IterationState(
-                id=uuid4(),
-                number=len(run_state.iterations) + 1,
-                started_at=datetime.now(UTC),
-            )
-            self.repository.add_iteration(run_state.id, current_iteration)
-            run_state.iterations.append(current_iteration)
-
-            response = self._chat(
-                user_prompt=prompt_input,
-                history=history,
-                run_context=run_context,
-            )
-
-            current_iteration.finish_reason = response.finish_reason
-            current_iteration.provider_finish_reason = response.provider_finish_reason
-            current_iteration.token_usage = response.token_usage.model_copy()
-
-            run_state.token_usage += response.token_usage
-            self.state.token_usage += response.token_usage
-
-            self.repository.update_iteration(current_iteration)
-            self.repository.update_run(run_state)
-            self.repository.update_agent(self.state)
+            response = self._call_llm(iteration=current_iteration, run_state=run_state, prompt_input=prompt_input)
 
             if response.finish_reason != FinishReason.STOP:
                 formatted_answer = ""
@@ -285,21 +263,7 @@ class Agent:
             )
 
             tool_calls = tool_calls[:self.max_tool_calls_per_iter]
-            for tool_call in tool_calls:
-                self.repository.add_tool_call(current_iteration.id, tool_call)
-                current_iteration.tool_calls.append(tool_call)
-
-            tasks = asyncio.run(self.tool_dispatcher.execute_many(tool_calls))
-            for tool_call, tool_result in tasks:
-                self.repository.update_tool_call(tool_call)
-                self.repository.add_tool_result(tool_result)
-
-                current_iteration.tool_results.append(tool_result)
-                
-                self._record_message(
-                    run_state, MessageRole.TOOL,
-                    format_tool_result(tool_call, tool_result), current_iteration,
-                )
+            self._execute_tools(tool_calls=tool_calls, iteration=current_iteration, run_state=run_state)
 
             if warning_text:
                 self._record_message(run_state, MessageRole.SYSTEM, warning_text, current_iteration)
@@ -310,9 +274,65 @@ class Agent:
             else:
                 run_state.status = RunStatus.COMPLETED
 
-            current_iteration.finished_at = datetime.now(UTC)
-            self.repository.update_iteration(current_iteration)
+            self._finish_iteration(current_iteration)
 
         return formatted_answer
+
+
+    def _start_iteration(self, run_state: RunState) -> IterationState:
+        iteration = IterationState(
+                id=uuid4(),
+                number=len(run_state.iterations) + 1,
+                started_at=datetime.now(UTC),
+            )
+        
+        self.repository.add_iteration(run_state.id, iteration)
+        run_state.iterations.append(iteration)
+
+        return iteration
+
+    def _finish_iteration(self, iteration: IterationState) -> None:
+        iteration.finished_at = datetime.now(UTC)
+        self.repository.update_iteration(iteration)
+
+    def _call_llm(self, iteration: IterationState, run_state: RunState, prompt_input: str) -> LLMResponse:
+        history = self._get_history(current_run_id=run_state.id)
+        run_context = self._get_run_context(run_state)
+
+        response = self._chat(
+            user_prompt=prompt_input,
+            history=history,
+            run_context=run_context,
+        )
+
+        iteration.finish_reason = response.finish_reason
+        iteration.provider_finish_reason = response.provider_finish_reason
+        iteration.token_usage = response.token_usage.model_copy()
+
+        run_state.token_usage += response.token_usage
+        self.state.token_usage += response.token_usage
+
+        self.repository.update_iteration(iteration)
+        self.repository.update_run(run_state)
+        self.repository.update_agent(self.state)
+
+        return response
+
+    def _execute_tools(self, tool_calls: list[ToolCall], iteration: IterationState, run_state: RunState) -> None:
+        for tool_call in tool_calls:
+            self.repository.add_tool_call(iteration.id, tool_call)
+            iteration.tool_calls.append(tool_call)
+
+        tasks = asyncio.run(self.tool_dispatcher.execute_many(tool_calls))
+        for tool_call, tool_result in tasks:
+            self.repository.update_tool_call(tool_call)
+            self.repository.add_tool_result(tool_result)
+
+            iteration.tool_results.append(tool_result)
+            
+            self._record_message(
+                run_state, MessageRole.TOOL,
+                format_tool_result(tool_call, tool_result), iteration,
+            )
             
             
