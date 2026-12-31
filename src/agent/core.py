@@ -167,9 +167,8 @@ class Agent:
         try:
             iterations = run_state.iterations
             current_iteration = iterations[-1] if iterations else None
-            if current_iteration:
-                current_iteration.finished_at = run_state.finished_at
-                self.repository.update_iteration(current_iteration)
+            if current_iteration is not None and current_iteration.finished_at is None:
+                self._finish_iteration(current_iteration)
         finally:
             try:
                 self.repository.update_run(run_state)
@@ -250,6 +249,10 @@ class Agent:
 
             formatted_answer, warning_text, tool_calls = parse_llm_text(response.content)
 
+            self._record_message(
+                run_state, MessageRole.ASSISTANT, response.content, current_iteration
+            )
+            
             if callback:
                 callback(
                     formatted_answer=formatted_answer,
@@ -258,9 +261,6 @@ class Agent:
                     run_state=run_state,
                 )
 
-            self._record_message(
-                run_state, MessageRole.ASSISTANT, response.content, current_iteration
-            )
 
             tool_calls = tool_calls[:self.max_tool_calls_per_iter]
             self._execute_tools(tool_calls=tool_calls, iteration=current_iteration, run_state=run_state)
