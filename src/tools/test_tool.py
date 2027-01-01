@@ -13,7 +13,7 @@ _read_file_definition = ToolDefinition(
         "type": "object",
         "properties": {
             "path": {
-                "type": "str",
+                "type": "string",
                 "description": "path of the file"
             }
         },
