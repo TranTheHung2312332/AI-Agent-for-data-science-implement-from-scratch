@@ -2,28 +2,31 @@
 
 The caller owns Agent instances, scheduling, permissions and lifecycle decisions.
 Agent and run metadata are stored separately from their child records. Writes
-are committed individually; reads return detached Pydantic models. Use one
-repository on the owning runtime thread and close it when the session ends.
+commit individually unless grouped with transaction(); reads return detached
+Pydantic models. Use one repository on the owning runtime thread and close it
+when the session ends.
 """
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel
 
 from src.schemas.agent import AgentState
+from src.schemas.iteration import IterationState
 from src.schemas.llm import TokenUsage
 from src.schemas.messages import Message
 from src.schemas.run import RunState
 from src.schemas.session import SessionState
-from src.schemas.task import Task
 from src.schemas.tools import ToolCall, ToolResult
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _SCHEMA = """
 CREATE TABLE sessions (
     id TEXT PRIMARY KEY NOT NULL,
@@ -41,36 +44,45 @@ CREATE TABLE agents (
 CREATE TABLE runs (
     id TEXT PRIMARY KEY NOT NULL,
     agent_id TEXT NOT NULL REFERENCES agents(id),
-    task_id TEXT REFERENCES tasks(id),
+    parent_run_id TEXT REFERENCES runs(id),
+    instruction TEXT,
+    acceptance_criteria TEXT NOT NULL,
     status TEXT NOT NULL,
-    iteration INTEGER NOT NULL CHECK (iteration >= 0),
     input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
     output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
     total_tokens INTEGER NOT NULL CHECK (total_tokens >= input_tokens + output_tokens),
     started_at TEXT NOT NULL,
-    finished_at TEXT
+    finished_at TEXT,
+    CHECK (parent_run_id IS NULL OR (parent_run_id <> id AND instruction IS NOT NULL))
 );
-CREATE TABLE tasks (
+CREATE TABLE iterations (
     id TEXT PRIMARY KEY NOT NULL,
-    planner_run_id TEXT NOT NULL REFERENCES runs(id),
-    worker_id TEXT NOT NULL REFERENCES agents(id),
-    instruction TEXT NOT NULL,
-    acceptance_criteria TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL CHECK (number >= 1),
+    finish_reason TEXT,
+    provider_finish_reason TEXT,
+    input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
+    output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+    total_tokens INTEGER NOT NULL CHECK (total_tokens >= input_tokens + output_tokens),
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    UNIQUE (run_id, number),
+    UNIQUE (run_id, id)
 );
 CREATE TABLE messages (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT UNIQUE NOT NULL,
     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    iteration_id TEXT,
     role TEXT NOT NULL,
     content TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id, iteration_id) REFERENCES iterations(run_id, id) ON DELETE CASCADE
 );
 CREATE TABLE tool_calls (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT UNIQUE NOT NULL,
-    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    iteration_id TEXT NOT NULL REFERENCES iterations(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     arguments TEXT NOT NULL,
     tries INTEGER NOT NULL CHECK (tries >= 0)
@@ -85,11 +97,10 @@ CREATE TABLE tool_results (
 );
 CREATE INDEX agents_session ON agents(session_id);
 CREATE INDEX runs_agent ON runs(agent_id, started_at);
-CREATE INDEX runs_task ON runs(task_id);
-CREATE INDEX tasks_planner_run ON tasks(planner_run_id);
-CREATE INDEX tasks_worker ON tasks(worker_id);
+CREATE INDEX runs_parent ON runs(parent_run_id);
 CREATE INDEX messages_run ON messages(run_id, sequence);
-CREATE INDEX tool_calls_run ON tool_calls(run_id, sequence);
+CREATE INDEX messages_iteration ON messages(iteration_id, sequence);
+CREATE INDEX tool_calls_iteration ON tool_calls(iteration_id, sequence);
 """
 
 
@@ -115,10 +126,12 @@ def _model_values(model: BaseModel, *, exclude: set[str] | None = None) -> dict[
     return values
 
 
-def _state_values(state: AgentState | RunState) -> dict[str, Any]:
+def _state_values(state: AgentState | RunState | IterationState) -> dict[str, Any]:
     """Flatten token counters; child lists have their own storage APIs."""
-    children = {"runs", "messages", "tool_calls", "tool_results", "token_usage"}
+    children = {"runs", "iterations", "messages", "tool_calls", "tool_results", "token_usage"}
     values = _model_values(state, exclude=children)
+    if isinstance(state, RunState):
+        values["acceptance_criteria"] = _json(values["acceptance_criteria"])
     return values | state.token_usage.model_dump(mode="json")
 
 
@@ -126,7 +139,9 @@ def _read_state(row: sqlite3.Row) -> dict[str, Any]:
     values = dict(row)
     values.pop("session_id", None)
     values.pop("agent_id", None)
-    values.pop("task_id", None)
+    values.pop("run_id", None)
+    if "acceptance_criteria" in values:
+        values["acceptance_criteria"] = _decode(values["acceptance_criteria"])
     values["token_usage"] = TokenUsage(
         input_tokens=values.pop("input_tokens"),
         output_tokens=values.pop("output_tokens"),
@@ -140,7 +155,7 @@ class AgentRepository:
 
     Missing reads return None; updates/deletes of missing records raise
     KeyError. Duplicate keys or invalid foreign keys raise IntegrityError.
-    Agent/run updates affect only their own metadata, not child records.
+    Agent/run/iteration updates affect only their own metadata, not child records.
     """
 
     def __init__(self, database: str | Path):
@@ -154,7 +169,10 @@ class AgentRepository:
                     f"BEGIN;\n{_SCHEMA}\nPRAGMA user_version = {_SCHEMA_VERSION};\nCOMMIT;"
                 )
             elif version != _SCHEMA_VERSION:
-                raise RuntimeError(f"Unsupported agent database schema version: {version}")
+                raise RuntimeError(
+                    f"Unsupported agent database schema version: {version}; expected {_SCHEMA_VERSION}. "
+                    "Use a new database or migrate the existing file explicitly."
+                )
         except Exception:
             self._db.close()
             raise
@@ -168,11 +186,40 @@ class AgentRepository:
     def close(self) -> None:
         self._db.close()
 
+    @contextmanager
+    def transaction(self) -> Iterator["AgentRepository"]:
+        """Group repository operations into one atomic unit of work.
+
+        A top-level scope commits on success and rolls back on any exception.
+        Nested scopes use savepoints; releasing a savepoint never commits the
+        enclosing transaction. Keep scopes short: do not wait for an LLM or
+        execute a tool inside one.
+        """
+        if not self._db.in_transaction:
+            self._db.execute("BEGIN")
+            # The connection context manager also rolls back if commit fails.
+            with self._db:
+                yield self
+            return
+
+        # The identifier is generated internally, never from caller input.
+        savepoint = f"repo_{uuid4().hex}"
+        self._db.execute(f"SAVEPOINT {savepoint}")
+        try:
+            yield self
+            self._db.execute(f"RELEASE SAVEPOINT {savepoint}")
+        except BaseException:
+            # Some SQLite errors may already have rolled back the transaction.
+            if self._db.in_transaction:
+                self._db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                self._db.execute(f"RELEASE SAVEPOINT {savepoint}")
+            raise
+
     # SQL identifiers below are internal constants, never agent/user inputs.
     def _insert(self, table: str, values: dict[str, Any]) -> None:
         columns = ", ".join(values)
         placeholders = ", ".join("?" for _ in values)
-        with self._db:
+        with self.transaction():
             self._db.execute(
                 f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",
                 tuple(values.values()),
@@ -182,7 +229,7 @@ class AgentRepository:
         self, table: str, identifier: UUID, values: dict[str, Any], key: str = "id"
     ) -> None:
         assignments = ", ".join(f"{name} = ?" for name in values)
-        with self._db:
+        with self.transaction():
             cursor = self._db.execute(
                 f"UPDATE {table} SET {assignments} WHERE {key} = ?",
                 (*values.values(), str(identifier)),
@@ -191,7 +238,7 @@ class AgentRepository:
                 raise KeyError(identifier)
 
     def _delete(self, table: str, identifier: UUID, key: str = "id") -> None:
-        with self._db:
+        with self.transaction():
             cursor = self._db.execute(
                 f"DELETE FROM {table} WHERE {key} = ?", (str(identifier),)
             )
@@ -248,34 +295,33 @@ class AgentRepository:
         self._update("agents", agent.id, values)
 
     def delete_agent(self, agent_id: UUID) -> None:
-        """Delete an unused record. Existing runs/tasks prevent deletion."""
+        """Delete an unused record. Existing runs prevent deletion."""
         self._delete("agents", agent_id)
 
     # Run CRUD
-    def add_run(self, agent_id: UUID, run: RunState, *, task_id: UUID | None = None) -> None:
-        if run.messages or run.tool_calls or run.tool_results:
-            raise ValueError("Add run messages, calls and results separately")
-        if task_id is not None:
-            task = self.get_task(task_id)
-            if task is None:
-                raise KeyError(task_id)
-            if task.worker_id != agent_id:
-                raise ValueError("Run agent must match the task's Worker")
-        self._insert(
-            "runs",
-            _state_values(run) | {
-                "agent_id": str(agent_id),
-                "task_id": str(task_id) if task_id is not None else None,
-            },
-        )
+    def add_run(self, agent_id: UUID, run: RunState) -> None:
+        if run.messages or run.iterations:
+            raise ValueError("Add run messages and iterations separately")
+        if run.parent_run_id is not None:
+            row = self._db.execute(
+                """SELECT parent.session_id AS parent_session, child.session_id AS child_session
+                   FROM runs r JOIN agents parent ON parent.id = r.agent_id
+                   JOIN agents child ON child.id = ?
+                   WHERE r.id = ?""",
+                (str(agent_id), str(run.parent_run_id)),
+            ).fetchone()
+            if row is None:
+                raise sqlite3.IntegrityError("Run parent or Agent does not exist")
+            if row["parent_session"] != row["child_session"]:
+                raise ValueError("Parent and child runs must belong to the same session")
+        self._insert("runs", _state_values(run) | {"agent_id": str(agent_id)})
 
     def _run_from_row(self, row: sqlite3.Row, include_details: bool) -> RunState:
         values = _read_state(row)
         if include_details:
             run_id = UUID(row["id"])
-            values["messages"] = self.list_messages(run_id)
-            values["tool_calls"] = self.list_tool_calls(run_id)
-            values["tool_results"] = self.list_tool_results(run_id)
+            values["messages"] = self.list_messages(run_id, include_iterations=False)
+            values["iterations"] = self.list_iterations(run_id, include_details=True)
         return RunState.model_validate(values)
 
     def get_run(self, run_id: UUID, *, include_details: bool = False) -> RunState | None:
@@ -283,86 +329,82 @@ class AgentRepository:
         return self._run_from_row(row, include_details) if row is not None else None
 
     def list_runs(
-        self, agent_id: UUID, *, task_id: UUID | None = None, include_details: bool = False
+        self, agent_id: UUID, *, parent_run_id: UUID | None = None, include_details: bool = False
     ) -> list[RunState]:
         query = "SELECT * FROM runs WHERE agent_id = ?"
         params = [str(agent_id)]
-        if task_id is not None:
-            query += " AND task_id = ?"
-            params.append(str(task_id))
+        if parent_run_id is not None:
+            query += " AND parent_run_id = ?"
+            params.append(str(parent_run_id))
         rows = self._db.execute(query + " ORDER BY started_at, rowid", params)
         return [self._run_from_row(row, include_details) for row in rows]
 
+    def list_child_runs(
+        self, parent_run_id: UUID, *, include_details: bool = False
+    ) -> list[RunState]:
+        rows = self._db.execute(
+            "SELECT * FROM runs WHERE parent_run_id = ? ORDER BY started_at, rowid",
+            (str(parent_run_id),),
+        )
+        return [self._run_from_row(row, include_details) for row in rows]
+
     def update_run(self, run: RunState) -> None:
+        current = self.get_run(run.id)
+        if current is None:
+            raise KeyError(run.id)
+        if current.parent_run_id != run.parent_run_id:
+            raise ValueError("A run's parent cannot be changed")
         values = _state_values(run)
         values.pop("id")
+        values.pop("parent_run_id")
         self._update("runs", run.id, values)
 
     def delete_run(self, run_id: UUID) -> None:
-        """Explicitly delete a run and its child records (not a lifecycle action)."""
+        """Delete a run and its records; child runs prevent deletion."""
         self._delete("runs", run_id)
 
-    # Task CRUD
-    @staticmethod
-    def _task_values(task: Task) -> dict[str, Any]:
-        values = _model_values(task)
-        values["acceptance_criteria"] = _json(values["acceptance_criteria"])
-        return values
+    # Iteration CRUD
+    def add_iteration(self, run_id: UUID, iteration: IterationState) -> None:
+        if iteration.messages or iteration.tool_calls or iteration.tool_results:
+            raise ValueError("Add iteration messages, calls and results separately")
+        self._insert("iterations", _state_values(iteration) | {"run_id": str(run_id)})
 
-    @staticmethod
-    def _task_from_row(row: sqlite3.Row) -> Task:
-        values = dict(row)
-        values["acceptance_criteria"] = _decode(values["acceptance_criteria"])
-        return Task.model_validate(values)
+    def _iteration_from_row(self, row: sqlite3.Row, include_details: bool) -> IterationState:
+        values = _read_state(row)
+        if include_details:
+            iteration_id = UUID(row["id"])
+            values["messages"] = self.list_iteration_messages(iteration_id)
+            values["tool_calls"] = self.list_tool_calls(iteration_id)
+            values["tool_results"] = self.list_tool_results(iteration_id)
+        return IterationState.model_validate(values)
 
-    def add_task(self, task: Task) -> None:
-        # Parent records must refer to the same conversation.
-        row = self._db.execute(
-            """SELECT planner.session_id AS planner_session, worker.session_id AS worker_session
-               FROM runs r JOIN agents planner ON planner.id = r.agent_id
-               JOIN agents worker ON worker.id = ?
-               WHERE r.id = ?""",
-            (str(task.worker_id), str(task.planner_run_id)),
-        ).fetchone()
-        if row is None:
-            raise sqlite3.IntegrityError("Task parent run or Worker does not exist")
-        if row["planner_session"] != row["worker_session"]:
-            raise ValueError("Task parent run and Worker must belong to the same session")
-        self._insert("tasks", self._task_values(task))
+    def get_iteration(
+        self, iteration_id: UUID, *, include_details: bool = False
+    ) -> IterationState | None:
+        row = self._get("iterations", iteration_id)
+        return self._iteration_from_row(row, include_details) if row is not None else None
 
-    def get_task(self, task_id: UUID) -> Task | None:
-        row = self._get("tasks", task_id)
-        return self._task_from_row(row) if row is not None else None
+    def list_iterations(
+        self, run_id: UUID, *, include_details: bool = False
+    ) -> list[IterationState]:
+        rows = self._db.execute(
+            "SELECT * FROM iterations WHERE run_id = ? ORDER BY number", (str(run_id),)
+        )
+        return [self._iteration_from_row(row, include_details) for row in rows]
 
-    def list_tasks(
-        self, planner_run_id: UUID | None = None, *, worker_id: UUID | None = None
-    ) -> list[Task]:
-        if planner_run_id is None and worker_id is None:
-            raise ValueError("Specify a Planner run or Worker")
-        conditions, params = [], []
-        if planner_run_id is not None:
-            conditions.append("planner_run_id = ?")
-            params.append(str(planner_run_id))
-        if worker_id is not None:
-            conditions.append("worker_id = ?")
-            params.append(str(worker_id))
-        query = "SELECT * FROM tasks WHERE " + " AND ".join(conditions)
-        rows = self._db.execute(query + " ORDER BY created_at, rowid", params)
-        return [self._task_from_row(row) for row in rows]
-
-    def update_task(self, task: Task) -> None:
-        current = self.get_task(task.id)
+    def update_iteration(self, iteration: IterationState) -> None:
+        current = self.get_iteration(iteration.id)
         if current is None:
-            raise KeyError(task.id)
-        if (current.planner_run_id, current.worker_id) != (task.planner_run_id, task.worker_id):
-            raise ValueError("Task parent run and Worker cannot be changed")
-        values = self._task_values(task)
-        for key in ("id", "planner_run_id", "worker_id"):
-            values.pop(key)
-        self._update("tasks", task.id, values)
+            raise KeyError(iteration.id)
+        if current.number != iteration.number:
+            raise ValueError("An iteration's number cannot be changed")
+        values = _state_values(iteration)
+        values.pop("id")
+        values.pop("number")
+        self._update("iterations", iteration.id, values)
 
-    def delete_task(self, task_id: UUID) -> None:
-        self._delete("tasks", task_id)
+    def delete_iteration(self, iteration_id: UUID) -> None:
+        self._delete("iterations", iteration_id)
 
     # Message CRUD; sequence preserves insertion order even with equal timestamps.
     @staticmethod
@@ -370,18 +412,35 @@ class AgentRepository:
         values = dict(row)
         values.pop("sequence")
         values.pop("run_id")
+        values.pop("iteration_id")
         return Message.model_validate(values)
 
-    def add_message(self, run_id: UUID, message: Message) -> None:
-        self._insert("messages", _model_values(message) | {"run_id": str(run_id)})
+    def add_message(
+        self, run_id: UUID, message: Message, *, iteration_id: UUID | None = None
+    ) -> None:
+        self._insert("messages", _model_values(message) | {
+            "run_id": str(run_id),
+            "iteration_id": str(iteration_id) if iteration_id is not None else None,
+        })
 
     def get_message(self, message_id: UUID) -> Message | None:
         row = self._get("messages", message_id)
         return self._message_from_row(row) if row is not None else None
 
-    def list_messages(self, run_id: UUID) -> list[Message]:
+    def list_messages(
+        self, run_id: UUID, *, include_iterations: bool = True
+    ) -> list[Message]:
+        """Read the whole run transcript, or just its run-level messages."""
+        query = "SELECT * FROM messages WHERE run_id = ?"
+        if not include_iterations:
+            query += " AND iteration_id IS NULL"
+        rows = self._db.execute(query + " ORDER BY sequence", (str(run_id),))
+        return [self._message_from_row(row) for row in rows]
+
+    def list_iteration_messages(self, iteration_id: UUID) -> list[Message]:
         rows = self._db.execute(
-            "SELECT * FROM messages WHERE run_id = ? ORDER BY sequence", (str(run_id),)
+            "SELECT * FROM messages WHERE iteration_id = ? ORDER BY sequence",
+            (str(iteration_id),),
         )
         return [self._message_from_row(row) for row in rows]
 
@@ -396,13 +455,13 @@ class AgentRepository:
     def _call_from_row(row: sqlite3.Row) -> ToolCall:
         values = dict(row)
         values.pop("sequence")
-        values.pop("run_id")
+        values.pop("iteration_id")
         values["arguments"] = _decode(values["arguments"])
         return ToolCall.model_validate(values)
 
-    def add_tool_call(self, run_id: UUID, call: ToolCall) -> None:
+    def add_tool_call(self, iteration_id: UUID, call: ToolCall) -> None:
         self._insert("tool_calls", {
-            "id": str(call.id), "run_id": str(run_id), "name": call.name,
+            "id": str(call.id), "iteration_id": str(iteration_id), "name": call.name,
             "arguments": _json(call.arguments), "tries": call.tries,
         })
 
@@ -410,9 +469,10 @@ class AgentRepository:
         row = self._get("tool_calls", call_id)
         return self._call_from_row(row) if row is not None else None
 
-    def list_tool_calls(self, run_id: UUID) -> list[ToolCall]:
+    def list_tool_calls(self, iteration_id: UUID) -> list[ToolCall]:
         rows = self._db.execute(
-            "SELECT * FROM tool_calls WHERE run_id = ? ORDER BY sequence", (str(run_id),)
+            "SELECT * FROM tool_calls WHERE iteration_id = ? ORDER BY sequence",
+            (str(iteration_id),),
         )
         return [self._call_from_row(row) for row in rows]
 
@@ -461,12 +521,12 @@ class AgentRepository:
         ).fetchone()
         return self._result_from_row(row) if row is not None else None
 
-    def list_tool_results(self, run_id: UUID) -> list[ToolResult]:
+    def list_tool_results(self, iteration_id: UUID) -> list[ToolResult]:
         rows = self._db.execute(
             """SELECT r.*, c.name FROM tool_results r
-               JOIN tool_calls c ON c.id = r.call_id WHERE c.run_id = ?
+               JOIN tool_calls c ON c.id = r.call_id WHERE c.iteration_id = ?
                ORDER BY c.sequence""",
-            (str(run_id),),
+            (str(iteration_id),),
         )
         return [self._result_from_row(row) for row in rows]
 
