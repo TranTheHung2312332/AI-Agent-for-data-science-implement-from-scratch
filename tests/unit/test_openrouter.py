@@ -52,7 +52,10 @@ class OpenRouterTests(unittest.TestCase):
 
     def test_cli_round_trip(self):
         env = {"DSA_LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "test"}
-        reply = b'{"choices":[{"message":{"content":"answer from OpenRouter"}}]}'
+        reply = json.dumps({
+            "choices": [{"message": {"content": "answer from OpenRouter"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+        }).encode()
         with (
             patch.dict(os.environ, env, clear=True),
             patch("src.main.load_settings", return_value=Settings(_env_file=None, API_KEY=None)),
