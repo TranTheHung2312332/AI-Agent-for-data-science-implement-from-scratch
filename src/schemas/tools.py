@@ -58,6 +58,8 @@ class ToolDefinition(_ToolModel):
 
 class ToolCall(_ToolModel):
     id: UUID
+    # Parsed proposals can exist before being assigned to a persisted iteration.
+    iteration_id: UUID | None = None
     name: _NonBlankText
     arguments: dict[str, Any]
     tries: int = Field(default=0, ge=0)
@@ -108,5 +110,4 @@ class ToolResult(_ToolModel):
                 )
 
         return self
-
 

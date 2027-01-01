@@ -16,10 +16,12 @@ class MessageRole(StrEnum):
 
 
 class Message(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     created_at: Timestamp
 
     id: UUID
+    run_id: UUID
+    iteration_id: UUID | None = None
     role: MessageRole
     content: str | None = None

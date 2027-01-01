@@ -3,11 +3,9 @@
 from enum import StrEnum
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from src.schemas.llm import TokenUsage
-from src.schemas.run import RunState
-
 
 class AgentStatus(StrEnum):
     IDLE = "idle"
@@ -27,7 +25,7 @@ class AgentState(BaseModel):
     )
 
     id: UUID
+    session_id: UUID
     role: AgentRole
     status: AgentStatus = AgentStatus.IDLE
     token_usage: TokenUsage
-    runs: list[RunState] = Field(default_factory=list)

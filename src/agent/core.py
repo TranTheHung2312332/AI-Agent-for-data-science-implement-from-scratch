@@ -6,12 +6,11 @@ from src.schemas.llm import FinishReason, TokenUsage, LLMResponse
 from src.schemas.messages import Message, MessageRole
 
 from src.schemas.agent import AgentRole, AgentState, AgentStatus
-from src.schemas.iteration import IterationState
-from src.schemas.run import RunState, RunStatus
+from src.schemas.iteration import Iteration
+from src.schemas.run import Run, RunStatus
 
 from src.schemas.tools import ToolCall
 
-from src.agent.parser import parse_llm_text
 from src.agent.formatter import format_tool_result
 
 from uuid import uuid4
@@ -72,20 +71,21 @@ class Agent:
 
         
     def _record_message(
-        self, run_state: RunState, role: MessageRole, content: str,
-        iteration: IterationState | None = None,
+        self, run_state: Run, role: MessageRole, content: str,
+        iteration: Iteration | None = None,
     ) -> None:
-        message = Message(id=uuid4(), role=role, content=content, created_at=datetime.now(UTC))
-
-        self.repository.add_message(
-            run_state.id, message, iteration_id=iteration.id if iteration is not None else None
+        message = Message(
+            id=uuid4(), run_id=run_state.id,
+            iteration_id=iteration.id if iteration is not None else None,
+            role=role, content=content, created_at=datetime.now(UTC),
         )
+        self.repository.add_message(message)
 
 
     def run(
         self, user_prompt: str, callback=None, *,
         parent_run_id: UUID | None = None, acceptance_criteria: list[str] | None = None,
-    ) -> tuple[RunState, str]:
+    ) -> tuple[Run, str]:
 
         # If startup fails, no run exists: do not enter its cleanup lifecycle.
         user_prompt = user_prompt.encode("utf-8", errors="replace").decode("utf-8")
@@ -128,7 +128,7 @@ class Agent:
     def _start_run(
         self, parent_run_id: UUID | None, user_prompt: str,
         acceptance_criteria: list[str] | None,
-    ) -> tuple[AgentState, RunState]:
+    ) -> tuple[AgentState, Run]:
         # Read fresh metadata; don't load previous runs into the Agent.
         with self.repository.transaction():
             agent_state = self._get_self_state()
@@ -138,8 +138,9 @@ class Agent:
                     f"because its current status is {agent_state.status}"
                 )
 
-            run_state = RunState(
+            run_state = Run(
                 id=uuid4(),
+                agent_id=self.agent_id,
                 status=RunStatus.RUNNING,
                 parent_run_id=parent_run_id,
                 instruction=user_prompt if parent_run_id is not None else None,
@@ -148,7 +149,7 @@ class Agent:
                 started_at=datetime.now(UTC),
             )
 
-            self.repository.add_run(self.agent_id, run_state)
+            self.repository.add_run(run_state)
             agent_state.status = AgentStatus.RUNNING
             self.repository.update_agent(agent_state)
 
@@ -158,7 +159,7 @@ class Agent:
 
         return agent_state, run_state
 
-    def _finish_run(self, run_state: RunState) -> None:
+    def _finish_run(self, run_state: Run) -> None:
         # Mark unfinished runs as failed to ensure every run ends in a terminal state.
         if run_state.status == RunStatus.RUNNING:
             run_state.status = RunStatus.FAILED
@@ -186,19 +187,21 @@ class Agent:
             self.repository.update_run(persisted_run)
             self.repository.update_agent(agent_state)
 
-    def _get_run_snapshot(self, run_id: UUID) -> RunState:
-        run_state = self.repository.get_run(run_id, include_details=True)
+    def _get_run_snapshot(self, run_id: UUID) -> Run:
+        run_state = self.repository.get_run(run_id)
         if run_state is None:
             raise KeyError(run_id)
         return run_state
 
-    def _get_run_context(self, run_id: UUID):
-        all_messages = self.repository.list_messages(run_id)
-
+    def _get_run_context(self, run_id: UUID) -> str:
+        """Default transcript for one run; roles can select their own context."""
+        owner = self.repository.get_run_agent(run_id)
+        if owner is None:
+            raise KeyError(run_id)
         return "\n".join(
-            f"[{m.role}]: {m.content}"
-            for m in all_messages
-            if m.role != MessageRole.USER
+            f"[{owner.role}][{message.role}]: {message.content}"
+            for message in self.repository.list_messages(run_id)
+            if message.role != MessageRole.USER
         )
 
     def _get_history(self, current_run_id: UUID | None = None, get_failed: bool = False):
@@ -233,81 +236,33 @@ class Agent:
 
 
     def _execute_run(
-        self, agent_state: AgentState, run_state: RunState, prompt_input: str, callback,
+        self, agent_state: AgentState, run_state: Run, prompt_input: str, callback,
     ) -> str:
-        formatted_answer = ""
-        while run_state.status == RunStatus.RUNNING:
-            if agent_state.token_usage.total_tokens >= self.relative_max_tokens_per_conv:
-                run_state.status = RunStatus.LIMIT_REACHED
-                break
-
-            if run_state.token_usage.total_tokens >= self.relative_max_tokens_per_run:
-                run_state.status = RunStatus.LIMIT_REACHED
-                break
-
-            current_iteration = self._start_iteration(run_state)
-
-            response = self._call_llm(
-                iteration=current_iteration, agent_state=agent_state,
-                run_state=run_state, prompt_input=prompt_input,
-            )
-
-            if response.finish_reason != FinishReason.STOP:
-                formatted_answer = ""
-                run_state.status = (
-                    RunStatus.LIMIT_REACHED if response.finish_reason == FinishReason.LENGTH
-                    else RunStatus.FAILED
-                )
-                break
-
-            formatted_answer, warning_text, tool_calls = parse_llm_text(response.content)
-
-            if callback:
-                callback(
-                    formatted_answer=formatted_answer,
-                    warning_text=warning_text,
-                    tool_calls=tool_calls,
-                    run_state=self._get_run_snapshot(run_state.id),
-                )
-
-            tool_calls = tool_calls[:self.max_tool_calls_per_iter]
-            self._execute_tools(tool_calls=tool_calls, iteration=current_iteration, run_state=run_state)
-
-            if warning_text:
-                self._record_message(run_state, MessageRole.SYSTEM, warning_text, current_iteration)
-
-            if tool_calls or warning_text:
-                if current_iteration.number >= self.max_iterations:
-                    run_state.status = RunStatus.LIMIT_REACHED
-            else:
-                run_state.status = RunStatus.COMPLETED
-
-            self._finish_iteration(current_iteration)
-
-        return formatted_answer
+        ...
 
 
-    def _start_iteration(self, run_state: RunState) -> IterationState:
+    def _start_iteration(self, run_state: Run) -> Iteration:
         iterations = self.repository.list_iterations(run_state.id)
         number = iterations[-1].number + 1 if iterations else 1
-        iteration = IterationState(
+        iteration = Iteration(
             id=uuid4(),
+            run_id=run_state.id,
             number=number,
             started_at=datetime.now(UTC),
         )
 
-        self.repository.add_iteration(run_state.id, iteration)
-        
+        self.repository.add_iteration(iteration)
+
         return iteration
 
-    def _finish_iteration(self, iteration: IterationState) -> None:
+    def _finish_iteration(self, iteration: Iteration) -> None:
         if iteration.finished_at is None:
             iteration.finished_at = datetime.now(UTC)
             self.repository.update_iteration(iteration)
 
     def _call_llm(
-        self, iteration: IterationState, agent_state: AgentState,
-        run_state: RunState, prompt_input: str,
+        self, iteration: Iteration, agent_state: AgentState,
+        run_state: Run, prompt_input: str,
     ) -> LLMResponse:
         history = self._get_history(current_run_id=run_state.id)
         run_context = self._get_run_context(run_state.id)
@@ -347,10 +302,13 @@ class Agent:
         agent_state.token_usage = next_agent.token_usage
         return response
 
-    def _execute_tools(self, tool_calls: list[ToolCall], iteration: IterationState, run_state: RunState) -> None:
+    def _execute_tools(self, tool_calls: list[ToolCall], iteration: Iteration, run_state: Run) -> None:
         with self.repository.transaction():
             for tool_call in tool_calls:
-                self.repository.add_tool_call(iteration.id, tool_call)
+                if tool_call.iteration_id not in (None, iteration.id):
+                    raise ValueError("Tool call belongs to a different iteration")
+                tool_call.iteration_id = iteration.id
+                self.repository.add_tool_call(tool_call)
 
         tasks = asyncio.run(self.tool_dispatcher.execute_many(tool_calls))
         for tool_call, tool_result in tasks:
