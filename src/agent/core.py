@@ -33,7 +33,7 @@ class Agent:
                  relative_max_tokens_per_conv: int = 500_000,
                  relative_max_tokens_per_run: int = 128_000,
                  max_iterations: int = 10,
-                 *, role: AgentRole
+                 *, agent_id: UUID, role: AgentRole
         ):
         self.repository = repository
         self.max_tool_calls_per_iter = max_tool_calls_per_iter
@@ -44,13 +44,18 @@ class Agent:
         self.tool_dispatcher = tool_dispatcher
         self.llm_caller = llm_caller
         
-        self.state = AgentState(
-            id=uuid4(),
-            role=role,
-            status=AgentStatus.IDLE,
-            token_usage=TokenUsage(input_tokens=0, output_tokens=0, total_tokens=0)
-        )
+        # The Manager (or standalone caller) registers the Agent before creating it.
+        self.agent_id = agent_id
+        state = self._get_self_state()
+        if state.role != role:
+            raise ValueError(f"Agent {agent_id} has role {state.role}, expected {role}")
 
+
+    def _get_self_state(self) -> AgentState:
+        state = self.repository.get_agent(self.agent_id)
+        if state is None:
+            raise KeyError(self.agent_id)
+        return state
 
 
     def _chat(self, user_prompt: str, history: str = '', run_context: str = ''):
@@ -76,44 +81,32 @@ class Agent:
             run_state.id, message, iteration_id=iteration.id if iteration is not None else None
         )
 
-        if iteration is None:
-            run_state.messages.append(message)
-        else:
-            iteration.messages.append(message)
 
     def run(
         self, user_prompt: str, callback=None, *,
         parent_run_id: UUID | None = None, acceptance_criteria: list[str] | None = None,
     ) -> tuple[RunState, str]:
 
-        # Temporary fix bug surrogate UTF-8
+        # If startup fails, no run exists: do not enter its cleanup lifecycle.
         user_prompt = user_prompt.encode("utf-8", errors="replace").decode("utf-8")
-        
-        run_state = self._start_run(
+        agent_state, run_state = self._start_run(
             parent_run_id=parent_run_id,
             user_prompt=user_prompt,
-            acceptance_criteria=acceptance_criteria
+            acceptance_criteria=acceptance_criteria,
         )
-        
-        prompt_input = user_prompt
-
-        if run_state.acceptance_criteria:
-            prompt_input += "\n\nAcceptance criteria:\n" + "\n".join(
-                f"- {criterion}" for criterion in run_state.acceptance_criteria
-            )
 
         try:
-            self.state.status = AgentStatus.RUNNING
-            self.repository.update_agent(self.state)
-
-            # A delegated Run already stores its input in instruction.
-            if parent_run_id is None:
-                self._record_message(run_state, MessageRole.USER, user_prompt)
+            prompt_input = user_prompt
+            if run_state.acceptance_criteria:
+                prompt_input += "\n\nAcceptance criteria:\n" + "\n".join(
+                    f"- {criterion}" for criterion in run_state.acceptance_criteria
+                )
 
             formatted_answer = self._execute_run(
+                agent_state=agent_state,
                 run_state=run_state,
                 prompt_input=prompt_input,
-                callback=callback
+                callback=callback,
             )
 
         except (KeyboardInterrupt, asyncio.CancelledError):
@@ -129,67 +122,89 @@ class Agent:
         finally:
             self._finish_run(run_state)
 
-        return run_state, formatted_answer
+        return self._get_run_snapshot(run_state.id), formatted_answer
 
 
-    def _start_run(self, parent_run_id: UUID, user_prompt: str, acceptance_criteria: list) -> RunState:
-        if self.state.status != AgentStatus.IDLE:
-            raise RuntimeError(f"Agent {self.state.id} cannot launch a new run because its current status is {self.state.status}")
+    def _start_run(
+        self, parent_run_id: UUID | None, user_prompt: str,
+        acceptance_criteria: list[str] | None,
+    ) -> tuple[AgentState, RunState]:
+        # Read fresh metadata; don't load previous runs into the Agent.
+        with self.repository.transaction():
+            agent_state = self._get_self_state()
+            if agent_state.status != AgentStatus.IDLE:
+                raise RuntimeError(
+                    f"Agent {agent_state.id} cannot launch a new run "
+                    f"because its current status is {agent_state.status}"
+                )
 
-        run_state = RunState(
-            id=uuid4(),
-            status=RunStatus.RUNNING,
-            parent_run_id=parent_run_id,
-            instruction=user_prompt if parent_run_id is not None else None,
-            acceptance_criteria=acceptance_criteria or [],
-            token_usage=TokenUsage(),
-            started_at=datetime.now(UTC),
-        )
-        self.repository.add_run(self.state.id, run_state)
-        self.state.runs.append(run_state)
+            run_state = RunState(
+                id=uuid4(),
+                status=RunStatus.RUNNING,
+                parent_run_id=parent_run_id,
+                instruction=user_prompt if parent_run_id is not None else None,
+                acceptance_criteria=acceptance_criteria or [],
+                token_usage=TokenUsage(),
+                started_at=datetime.now(UTC),
+            )
 
-        return run_state
+            self.repository.add_run(self.agent_id, run_state)
+            agent_state.status = AgentStatus.RUNNING
+            self.repository.update_agent(agent_state)
 
+            # A delegated Run already stores its input in instruction.
+            if parent_run_id is None:
+                self._record_message(run_state, MessageRole.USER, user_prompt)
 
+        return agent_state, run_state
 
     def _finish_run(self, run_state: RunState) -> None:
+        # Mark unfinished runs as failed to ensure every run ends in a terminal state.
         if run_state.status == RunStatus.RUNNING:
-                run_state.status = RunStatus.FAILED
+            run_state.status = RunStatus.FAILED
 
-        run_state.finished_at = datetime.now(UTC)
+        with self.repository.transaction():
+            # Use the last committed metadata so cleanup never overwrites saved usage.
+            agent_state = self._get_self_state()
+            persisted_run = self.repository.get_run(run_state.id)
+            if persisted_run is None:
+                raise KeyError(run_state.id)
 
-        if self.state.token_usage.total_tokens >= self.relative_max_tokens_per_conv:
-            self.state.status = AgentStatus.STOPPED
-        elif self.state.status == AgentStatus.RUNNING:
-            self.state.status = AgentStatus.IDLE
+            if agent_state.token_usage.total_tokens >= self.relative_max_tokens_per_conv:
+                agent_state.status = AgentStatus.STOPPED
+            elif agent_state.status == AgentStatus.RUNNING:
+                agent_state.status = AgentStatus.IDLE
 
-        # Close an interrupted iteration before persisting the final Run.
-        try:
-            iterations = run_state.iterations
+            # Close an interrupted iteration without overwriting an existing end time.
+            iterations = self.repository.list_iterations(run_state.id)
             current_iteration = iterations[-1] if iterations else None
             if current_iteration is not None and current_iteration.finished_at is None:
                 self._finish_iteration(current_iteration)
-        finally:
-            try:
-                self.repository.update_run(run_state)
-            finally:
-                self.repository.update_agent(self.state)
 
+            persisted_run.status = run_state.status
+            persisted_run.finished_at = datetime.now(UTC)
+            self.repository.update_run(persisted_run)
+            self.repository.update_agent(agent_state)
 
+    def _get_run_snapshot(self, run_id: UUID) -> RunState:
+        run_state = self.repository.get_run(run_id, include_details=True)
+        if run_state is None:
+            raise KeyError(run_id)
+        return run_state
 
+    def _get_run_context(self, run_id: UUID):
+        all_messages = self.repository.list_messages(run_id)
 
-
-    def _get_run_context(self, run_state: RunState):
         return "\n".join(
             f"[{m.role}]: {m.content}"
-            for m in run_state.all_messages
+            for m in all_messages
             if m.role != MessageRole.USER
         )
 
-    def _get_history(self, current_run_id: UUID=None, get_failed: bool=False):
+    def _get_history(self, current_run_id: UUID | None = None, get_failed: bool = False):
         history = []
 
-        for run in self.state.runs:
+        for run in self.repository.list_runs(self.agent_id):
             if run.id == current_run_id:
                 continue
 
@@ -202,7 +217,7 @@ class Agent:
 
             messages = "\n".join(
                 ([f"[task]: {run.instruction}"] if run.instruction is not None else [])
-                + [f"[{m.role}]: {m.content}" for m in run.all_messages]
+                + [f"[{m.role}]: {m.content}" for m in self.repository.list_messages(run.id)]
             )
 
             history.append(
@@ -217,10 +232,12 @@ class Agent:
         ...
 
 
-    def _execute_run(self, run_state: RunState, prompt_input: str, callback) -> str:
+    def _execute_run(
+        self, agent_state: AgentState, run_state: RunState, prompt_input: str, callback,
+    ) -> str:
         formatted_answer = ""
         while run_state.status == RunStatus.RUNNING:
-            if self.state.token_usage.total_tokens >= self.relative_max_tokens_per_conv:
+            if agent_state.token_usage.total_tokens >= self.relative_max_tokens_per_conv:
                 run_state.status = RunStatus.LIMIT_REACHED
                 break
 
@@ -230,37 +247,28 @@ class Agent:
 
             current_iteration = self._start_iteration(run_state)
 
-            response = self._call_llm(iteration=current_iteration, run_state=run_state, prompt_input=prompt_input)
+            response = self._call_llm(
+                iteration=current_iteration, agent_state=agent_state,
+                run_state=run_state, prompt_input=prompt_input,
+            )
 
             if response.finish_reason != FinishReason.STOP:
                 formatted_answer = ""
-                reason = response.finish_reason.value
-                
                 run_state.status = (
                     RunStatus.LIMIT_REACHED if response.finish_reason == FinishReason.LENGTH
                     else RunStatus.FAILED
-                )
-                self._record_message(
-                    run_state, MessageRole.SYSTEM,
-                    f"LLM generation ended: {reason}; response was not processed.",
-                    current_iteration,
                 )
                 break
 
             formatted_answer, warning_text, tool_calls = parse_llm_text(response.content)
 
-            self._record_message(
-                run_state, MessageRole.ASSISTANT, response.content, current_iteration
-            )
-            
             if callback:
                 callback(
                     formatted_answer=formatted_answer,
                     warning_text=warning_text,
                     tool_calls=tool_calls,
-                    run_state=run_state,
+                    run_state=self._get_run_snapshot(run_state.id),
                 )
-
 
             tool_calls = tool_calls[:self.max_tool_calls_per_iter]
             self._execute_tools(tool_calls=tool_calls, iteration=current_iteration, run_state=run_state)
@@ -280,24 +288,29 @@ class Agent:
 
 
     def _start_iteration(self, run_state: RunState) -> IterationState:
+        iterations = self.repository.list_iterations(run_state.id)
+        number = iterations[-1].number + 1 if iterations else 1
         iteration = IterationState(
-                id=uuid4(),
-                number=len(run_state.iterations) + 1,
-                started_at=datetime.now(UTC),
-            )
-        
-        self.repository.add_iteration(run_state.id, iteration)
-        run_state.iterations.append(iteration)
+            id=uuid4(),
+            number=number,
+            started_at=datetime.now(UTC),
+        )
 
+        self.repository.add_iteration(run_state.id, iteration)
+        
         return iteration
 
     def _finish_iteration(self, iteration: IterationState) -> None:
-        iteration.finished_at = datetime.now(UTC)
-        self.repository.update_iteration(iteration)
+        if iteration.finished_at is None:
+            iteration.finished_at = datetime.now(UTC)
+            self.repository.update_iteration(iteration)
 
-    def _call_llm(self, iteration: IterationState, run_state: RunState, prompt_input: str) -> LLMResponse:
+    def _call_llm(
+        self, iteration: IterationState, agent_state: AgentState,
+        run_state: RunState, prompt_input: str,
+    ) -> LLMResponse:
         history = self._get_history(current_run_id=run_state.id)
-        run_context = self._get_run_context(run_state)
+        run_context = self._get_run_context(run_state.id)
 
         response = self._chat(
             user_prompt=prompt_input,
@@ -309,30 +322,42 @@ class Agent:
         iteration.provider_finish_reason = response.provider_finish_reason
         iteration.token_usage = response.token_usage.model_copy()
 
-        run_state.token_usage += response.token_usage
-        self.state.token_usage += response.token_usage
+        # Mutate copies first: a DB rollback cannot undo in-memory token accounting.
+        next_run = run_state.model_copy(deep=True)
+        next_agent = agent_state.model_copy(deep=True)
+        next_run.token_usage += response.token_usage
+        next_agent.token_usage += response.token_usage
 
-        self.repository.update_iteration(iteration)
-        self.repository.update_run(run_state)
-        self.repository.update_agent(self.state)
+        with self.repository.transaction():
+            self.repository.update_iteration(iteration)
+            self.repository.update_run(next_run)
+            self.repository.update_agent(next_agent)
+            if response.finish_reason == FinishReason.STOP:
+                self._record_message(
+                    run_state, MessageRole.ASSISTANT, response.content, iteration,
+                )
+            else:
+                self._record_message(
+                    run_state, MessageRole.SYSTEM,
+                    f"LLM generation ended: {response.finish_reason.value}; response was not processed.",
+                    iteration,
+                )
 
+        run_state.token_usage = next_run.token_usage
+        agent_state.token_usage = next_agent.token_usage
         return response
 
     def _execute_tools(self, tool_calls: list[ToolCall], iteration: IterationState, run_state: RunState) -> None:
-        for tool_call in tool_calls:
-            self.repository.add_tool_call(iteration.id, tool_call)
-            iteration.tool_calls.append(tool_call)
+        with self.repository.transaction():
+            for tool_call in tool_calls:
+                self.repository.add_tool_call(iteration.id, tool_call)
 
         tasks = asyncio.run(self.tool_dispatcher.execute_many(tool_calls))
         for tool_call, tool_result in tasks:
-            self.repository.update_tool_call(tool_call)
-            self.repository.add_tool_result(tool_result)
-
-            iteration.tool_results.append(tool_result)
-            
-            self._record_message(
-                run_state, MessageRole.TOOL,
-                format_tool_result(tool_call, tool_result), iteration,
-            )
-            
-            
+            with self.repository.transaction():
+                self.repository.update_tool_call(tool_call)
+                self.repository.add_tool_result(tool_result)
+                self._record_message(
+                    run_state, MessageRole.TOOL,
+                    format_tool_result(tool_call, tool_result), iteration,
+                )
